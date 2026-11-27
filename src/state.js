@@ -18,45 +18,46 @@ export const state = {
     userScrolledUp: false,
     savedScrollTop: 0,
     abortController: null,
-    // Последние реальные тела запросов (после подстановок ST), секреты вымыты.
-    // Только для инспектора «Отправленные»; кап 5, в персистентность не уходит.
+    // Last real request bodies (after ST substitutions), secrets redacted.
+    // Inspector ("Sent") only; capped at 5, never persisted.
     requestLog: [],
-    // Флаг остановки, живущий дольше abortController: контроллер зануляется после
-    // каждого callGenerate, поэтому Stop между tool-раундами без этого флага терялся.
+    // Stop flag that outlives abortController: the controller is nulled after
+    // every callGenerate, so Stop between tool rounds used to get lost without it.
     generationStopped: false,
     htmlBlockCounter: 0,
     htmlBlockRegistry: new Map(),
     tokenCountCache: new Map(),
     tokenCountPromises: new Map(),
 
-    // Кэш системного промпта buildSystemContent() с dirty-flag инвалидацией.
-    // buildSystemContent фактически пересобирает async лорбук-контекст (fetch WI на
-    // каждую активную книгу), и в типовой одной генерации он вызывается минимум дважды
-    // (assembleMessages для fullPromptText и сама отправка). Кэшируем Promise, чтобы:
-    //   - между инвалидациями пересборка шла ровно 1 раз за эпоху;
-    //   - конкурентные вызовы делали 1 асинхронную работу, а не N.
+    // buildSystemContent() system prompt cache with dirty-flag invalidation.
+    // buildSystemContent actually rebuilds async lorebook context (a WI fetch per
+    // active book) and a typical single generation calls it at least twice
+    // (assembleMessages for fullPromptText and the actual send). The Promise is
+    // cached so that:
+    //   - between invalidations the rebuild runs exactly once per epoch;
+    //   - concurrent calls do 1 async job instead of N.
     //   _systemPromptCache        : Promise<string> | null
-    //   _systemPromptSig          : 8-симв. hex подпись relevant-inputs (лёгкая страховка
-    //                                от забытого invalidate; см. _computeSystemPromptSignature
-    //                                в api.js).
-    //   _systemPromptDirty        : true → следующий вызов точно пересоберёт промпт.
-    //   _systemPromptEpoch        : монотонно растёт на каждой инвалидации (отладка/метрики).
+    //   _systemPromptSig          : 8-char hex signature of relevant inputs (light
+    //                                guard against a forgotten invalidate; see
+    //                                _computeSystemPromptSignature in api.js).
+    //   _systemPromptDirty        : true → the next call definitely rebuilds the prompt.
+    //   _systemPromptEpoch        : grows monotonically on each invalidation (debug/metrics).
     systemPromptCache: null,
     systemPromptSig: null,
     systemPromptDirty: true,
     systemPromptEpoch: 0,
 
-    // Сообщение/прогресс последней инвалидации (для _dbgAdd в invalidate-обёртке).
+    // Message/progress of the last invalidation (for _dbgAdd in the invalidate wrapper).
     systemPromptInvalidateReason: 'init'
 };
 
 /**
- * Поднимает dirty-флаг кэша системного промпта и обнуляет закэшированный Promise.
- * Дёргано точечно из тех мест, что меняют любой вход, формирующий системный промпт:
- * настройки, памяти, активные лорбуки, чат/персонаж, выбор сессии, bucket load/recovery.
- * Безопасна для повторного вызова; возраст _epoch растёт при каждом вызове.
+ * Sets the system prompt cache dirty flag and drops the cached Promise.
+ * Called point-wise from every place that changes any input shaping the system
+ * prompt: settings, memories, active lorebooks, chat/character, session pick,
+ * bucket load/recovery. Safe to call repeatedly; _epoch age grows each call.
  *
- * @param {string} [reason] — короткое описание источника инвалидации (для _dbgAdd).
+ * @param {string} [reason] — short description of the invalidation source (for _dbgAdd).
  */
 export function invalidateSystemPromptCache(reason = 'unspec') {
     state.systemPromptDirty = true;
@@ -67,12 +68,12 @@ export function invalidateSystemPromptCache(reason = 'unspec') {
 }
 
 /**
- * Чистая функция принятия решения о применении кэша системного промпта.
- * Экспортирована отдельно, чтобы можно было unit-тестировать логику не подтягивая
- * ST-контекст и не запуская пересборку промпта.
+ * Pure decision function for applying the system prompt cache.
+ * Exported separately so the logic can be unit-tested without pulling in the
+ * ST context or triggering a prompt rebuild.
  *
- * @param {object} st        — state-объект (с _systemPromptCache/_systemPromptSig/_systemPromptDirty)
- * @param {string} curSig    — подпись текущих входов, вычисленная до вызова кэша
+ * @param {object} st        — state object (with _systemPromptCache/_systemPromptSig/_systemPromptDirty)
+ * @param {string} curSig    — signature of the current inputs, computed before the cache call
  * @returns {{useCache: boolean, reason: string}}
  */
 export function decideSystemPromptCache(st, curSig) {

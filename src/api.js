@@ -32,8 +32,8 @@ import { redactRequestBody, logOutgoingRequest, _patchFetchForGeneration, _unpat
 export { buildSystemContent, assembleMessages, estimateTokens, getMainChatSlice, _buildAiContextForHistoryMsg, formatPayloadAsText, _computeSystemPromptSignature } from './api/prompt-builder.js';
 export { redactRequestBody, logOutgoingRequest } from './api/request-inspector.js';
 
-// Таймаут одного вызова инструмента: сетевые тулы (search_web/read_url) не должны
-// вешать весь раунд. Константа вместо настройки — пока ни один сценарий не потребовал другого.
+// Per-tool-call timeout: network tools (search_web/read_url) must not hang the
+// whole round. A constant instead of a setting — no scenario has needed otherwise.
 const TOOL_TIMEOUT_MS = 60000;
 
 
@@ -120,13 +120,13 @@ async function _callGenerateInner(session, settings, pendingText, onChunk, nativ
     nativeTools = resolved.nativeTools;
     const toolsPayload = nativeTools ? { tools: toOpenAITools(), tool_choice: 'auto' } : {};
 
-    // Текстовый протокол: хвост после закрытого tool_call — выдуманный моделью
-    // «результат» инструмента; отсекается на ЛЮБОМ транспорте. Custom-ветка
-    // раньше возвращалась рано и весь этот cut пропускала — fabricated-текст
-    // оставался в сообщении (profile+streaming проходил через генератор, где
-    // cut был). Незакрытый фенс закрывается: без этого cut бессилен (режет
-    // только закрытые блоки), а display-регэксп незакрытого фенса глотает весь
-    // продолжающийся ответ.
+    // Text protocol: the tail after a closed tool_call is a model-fabricated
+    // "tool result"; cut on ANY transport. The custom branch used to return
+    // early and skipped this whole cut — fabricated text stayed in the message
+    // (profile+streaming went through the generator where the cut existed).
+    // An unclosed fence gets closed: without that the cut is powerless (it only
+    // cuts closed blocks) and the display regex for an unclosed fence swallows
+    // the entire continuing answer.
     const cutFabricatedTail = (t) => {
         if (!settings.toolsEnabled || nativeTools) return t;
         const cut = findToolCallCut(t);
@@ -213,8 +213,8 @@ async function _callGenerateInner(session, settings, pendingText, onChunk, nativ
             if (textParts.length > 0) t = textParts.join('\n');
         }
 
-        // Прокси (Elysium и подобные) в tool_call-раунде возвращают content,
-        // сериализованный как JSON-строку пустоты: '""'. Это не текст ответа.
+        // Proxies (Elysium and the like) return content in a tool_call round
+        // serialized as an empty JSON string: '""'. That is not reply text.
         if (t === '""' || t === "''") t = '';
 
         return { t, r };
@@ -299,9 +299,9 @@ async function _callGenerateInner(session, settings, pendingText, onChunk, nativ
             }
         } catch (e) {
             if (state.abortController === abort) state.abortController = null;
-            // Чужой AbortError (сеть/браузер оборвали fetch без нашего сигнала)
-            // не глотаем — пробрасываем в обработчик ошибок, иначе запрос умирал
-            // молча (BUG-6: ни ответа, ни диалога, частичный текст терялся из вида).
+            // A foreign AbortError (network/browser killed the fetch without our
+            // signal) is not swallowed — rethrow to the error handler, otherwise
+            // the request died silently: no reply, no dialog, partial text lost.
             if (abort.signal.aborted) return null;
             throw e;
         }
@@ -350,11 +350,11 @@ async function _callGenerateInner(session, settings, pendingText, onChunk, nativ
 
     let asyncGeneratorFn;
 
-    // Перехват window.fetch на время ИНИЦИАЦИИ запроса (sendRequest/processRequest
-    // делают fetch внутри себя): нормализуем тело (reasoning_effort и пр.) и пишем
-    // в журнал инспектора. Scope сужен до бэкенд-эндпоинтов генерации ST, чтобы не
-    // трогать чужие запросы; счётчик вложенности делает restore корректным при
-    // пересекающихся генерациях (раньше внешний finally гасил патч внутренней).
+    // window.fetch interception during request INITIATION (sendRequest/processRequest
+    // fetch internally): normalize the body (reasoning_effort etc.) and record it
+    // in the inspector journal. Scope narrowed to ST generation backend endpoints
+    // so foreign requests are untouched; the nesting counter keeps restore correct
+    // for overlapping generations (an outer finally used to kill the inner patch).
     _patchFetchForGeneration();
 
     try {
@@ -466,7 +466,7 @@ async function _callGenerateInner(session, settings, pendingText, onChunk, nativ
         const finishReason = lastValue?.finish_reason || lastValue?.state?.finish_reason || lastValue?.stop_reason || lastValue?.choices?.[0]?.finish_reason;
         const isMaxTokens = finishReason === 'length' || finishReason === 'max_tokens' || finishReason === 'stop_limit';
 
-        // Текстовый протокол: тот же cut на любом транспорте (см. cutFabricatedTail).
+        // Text protocol: the same cut on any transport (see cutFabricatedTail).
         text = cutFabricatedTail(text);
 
         if (state.abortController === abort) state.abortController = null;
@@ -475,9 +475,9 @@ async function _callGenerateInner(session, settings, pendingText, onChunk, nativ
 
     const gen = typeof asyncGeneratorFn === 'function' ? asyncGeneratorFn() : asyncGeneratorFn;
 
-    // Стриминг + текстовый протокол: как только закрылся tool_call-блок и модель
-    // начала писать дальше — обрываем генерацию (abort), иначе она додумает
-    // «результат» инструмента. Ответ возвращается усечённым по точке обрыва.
+    // Streaming + text protocol: as soon as a tool_call block closes and the model
+    // starts writing on — abort the generation, otherwise it will hallucinate the
+    // tool "result". The answer is returned truncated at the cut point.
     const tcCutEnabled = !!settings.toolsEnabled && !nativeTools;
     let tcCutAt = null;
     const cutResult = () => tcCutAt === null ? undefined
@@ -612,18 +612,18 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
     let accumulatedReasoning = null;
     let lastRoundPartialText = '';
     let genToolRound = 0;
-    // RAF-throttle стриминга: раньше на каждый чанк (~50-100ms) шёл полный
-    // innerHTML = renderMarkdown(stripMemoryBlock(text)) → O(N²) по ростущей длине.
-    // Теперь обновляем DOM не чаще 60fps — падение CPU без изменения визуального
-    // результата. _rafScheduled гасит дребезг дубль-чанков внутри одного кадра.
+    // Streaming RAF throttle: previously every chunk (~50-100ms) ran a full
+    // innerHTML = renderMarkdown(stripMemoryBlock(text)) → O(N²) over growing length.
+    // DOM now updates at most at 60fps — CPU drops with no visual difference.
+    // _rafScheduled debounces duplicate chunks within one frame.
     let _streamRafScheduled = false;
     let _streamPendingArgs = null;
     let streamRenderer = null;
     let reasoningRenderer = null;
 
     const cleanupCursor = () => {
-        // Сброс pending RAF: мы покидаем контекст стрима, и incidental flush после
-        // удаления эл-та курса мог бы бросать исключение или перерисовать устаревший DOM.
+        // Reset pending RAF: we are leaving the stream context, and an incidental
+        // flush after removing the cursor element could throw or repaint stale DOM.
         _streamRafScheduled = false;
         _streamPendingArgs = null;
         if (streamRenderer) { streamRenderer.destroy(); streamRenderer = null; }
@@ -676,8 +676,8 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
                 streamReasoningBlockEl = document.createElement('details');
                 streamReasoningBlockEl.className = 'scp-reasoning-block';
                 streamReasoningBlockEl.style.display = 'none';
-                // Единая анатомия гармошки с тулами: [метка] [статус-пилюля] [▶].
-                // Классы пилюли/шеврона общие с 16-tool-calls.css.
+                // Uniform tool accordion anatomy: [label] [status pill] [▶].
+                // Pill/chevron classes are shared with 16-tool-calls.css.
                 streamReasoningSummaryEl = document.createElement('summary');
                 streamReasoningSummaryEl.className = 'scp-reasoning-summary';
                 streamReasoningSummaryEl.innerHTML = '<span class="scp-reasoning-label">Размышления</span>'
@@ -709,9 +709,9 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
             }
         }
 
-        // RAF throttle: копим последний аргумент-набор, пере-рендер не чаще 60fps.
-        // Visual идентичен: при каждом flush'е рендерим текущий streamAccumText целиком
-        // (как и раньше — никакого дельта-merge), просто режем частоту.
+        // RAF throttle: keep only the latest argument set, re-render at most 60fps.
+        // Visually identical: each flush renders the whole current streamAccumText
+        // (as before — no delta merge), just less often.
         _streamPendingArgs = { text, reasoning, reasoningMs, reasoningDone };
         if (!_streamRafScheduled && streamContentEl) {
             _streamRafScheduled = true;
@@ -728,15 +728,15 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
         }
     };
 
-    // Тот же код рендера, что и раньше, но вызывается из RAF callback'а.
+    // Same render code as before, but invoked from the RAF callback.
     const _streamFlushChunk = ({ text, reasoning, reasoningMs, reasoningDone }) => {
         if (!streamContentEl) return;
         let procReasoning = reasoning || '';
-        // Дешёвые guard'ы: полнотекстовые replace гоняются только когда маркеры есть.
+        // Cheap guards: full-text replaces run only when markers are present.
         let procText = /```memory-update/i.test(text) ? stripMemoryBlock(text) : text;
 
         let tcIndex = 0;
-        // Контент первым: исполненные инструменты соответствуют фенсам контента.
+        // Content first: executed tools map to content fences.
         if (/```tool_call/i.test(procText)) {
             const resC = extractToolCallPlaceholders(procText, tcIndex);
             procText = resC.text;
@@ -761,8 +761,8 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
             }
         }
 
-        // Инкрементальный рендер: рендерер фиксирует дельту по безопасным
-        // границам markdown и троттлит через RAF — полный re-render на кадр не нужен.
+        // Incremental render: the renderer commits the delta at safe markdown
+        // boundaries and throttles via RAF — no full re-render per frame.
         streamRenderer.push(procText);
 
         if (state.activeToolCalls.length || tcIndex > 0) {
@@ -798,8 +798,9 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
             tokensIn
         });
 
-        // Диагностика, не блокировка: промпт крупнее заявленного окна — в дебаг-лог
-        // для разбора (провайдер вправе молча деградировать, см. GEN_DONE chars:0).
+        // Diagnostics, not enforcement: a prompt larger than the declared window
+        // goes to the debug log for analysis (the provider may silently degrade,
+        // see GEN_DONE chars:0).
         const stCtx = SillyTavern.getContext();
         const stWindow = stCtx.chatCompletionSettings?.openai_max_context
             || stCtx.textCompletionSettings?.max_context
@@ -822,9 +823,10 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
 
         cleanupCursor();
 
-        // Reasoning без текста — тоже сбой (провайдер проглотил ошибку и вернул
-        // «пустой успех»). Пустой текст при нативных tool_calls — норма (модель
-        // сразу зовёт инструмент), при текстовом протоколе фенс остаётся в text.
+        // Reasoning without text is a failure too (the provider swallowed an error
+        // and returned an "empty success"). Empty text with native tool_calls is
+        // normal (the model calls a tool right away); with the text protocol the
+        // fence stays in text.
         if (result && !String(result.text || '').trim() && !(result.toolCalls || []).length) {
             toastr.warning('⚠ Генерация не удалась: ИИ вернул пустой ответ (только размышления). Попробуйте повторить или уменьшить контекст.', EXT_DISPLAY, { timeOut: 10000 });
         }
@@ -837,23 +839,23 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
             let roundRawToolCalls = result.rawToolCalls || null;
             let extraHistory = [];
             let nativeHistory = [];
-            // Анти-цикл: фингерпринты успешно исполненных вызовов за генерацию.
-            // Повтор с теми же аргументами не исполняется — модель получает заметку
-            // и должна уточнить запрос или ответить. Ошибки в Set не попадают: ретрай легален.
+            // Anti-loop: fingerprints of successfully executed calls per generation.
+            // A repeat with the same arguments is not executed — the model gets a
+            // note and must clarify or answer. Errors never enter the Set: a retry is legitimate.
             const executedToolFingerprints = new Set();
-            // Раунды тулов (перезаписывается каждый раунд): финальный no-tools
-            // проход использует последний, чтобы подложить результаты в промпт.
+            // Tool rounds (overwritten every round): the final no-tools pass uses
+            // the last one to inject the results into the prompt.
             let roundEntries = [];
 
             accumulatedText = roundText;
             accumulatedReasoning = roundReasoning || null;
-            // Текст текущего раунда по состоянию на последний чанк: при Stop
-            // посреди раунда nextResult=null, и без него настримленный кусок
-            // пропадал из финального сообщения, хотя был виден на экране.
+            // Current round text as of the last chunk: on Stop mid-round
+            // nextResult=null, and without it the streamed piece vanished from the
+            // final message although it was visible on screen.
             lastRoundPartialText = '';
-            // Ретрай пустого continuation — один на всю генерацию, чтобы не зациклиться.
+            // Empty-continuation retry — one per generation, to avoid a loop.
             let emptyContinuationRetried = false;
-            // Бюджет фазовых ретраев сбоя стрима (planStreamRecovery) на всю генерацию.
+            // Phased stream-failure retry budget (planStreamRecovery) for the whole generation.
             let streamRetriesLeft = genRetryMax;
 
             const _updateLiveUI = (tempText = '', tempReasoning = null) => {
@@ -868,7 +870,7 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
                 let procText = /```memory-update/i.test(combinedText) ? stripMemoryBlock(combinedText) : combinedText;
                 let tcIndex = 0;
 
-                // Контент первым: см. комментарий в _streamFlushChunk.
+                // Content first: see the comment in _streamFlushChunk.
                 if (/```tool_call/i.test(procText)) {
                     const resC = extractToolCallPlaceholders(procText, tcIndex);
                     procText = resC.text;
@@ -880,10 +882,10 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
                     tcIndex = resR.nextIndex;
                 }
 
-                // cleanupCursor() после раунда 1 уничтожил рендереры —
-                // пересоздаём, иначе раунды 2+ идут вслепую (текст не стримится).
-                // recreated-рендерер с renderedLen=0 при первом push делает полный
-                // innerHTML-replace — накопленный текст раунда 1 перерисуется корректно.
+                // cleanupCursor() after round 1 destroyed the renderers — recreate
+                // them, otherwise rounds 2+ stream blind (text never streams).
+                // A recreated renderer with renderedLen=0 does a full innerHTML
+                // replace on the first push — accumulated round-1 text repaints correctly.
                 if (!streamRenderer && streamContentEl) {
                     streamRenderer = createStreamRenderer({ el: streamContentEl, preprocessed: true, onScroll: () => smartScrollToBottom() });
                 }
@@ -985,7 +987,7 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
                             entry.result = res;
                             // Tools report failures via { error } instead of
                             // throwing (search_web provider fallback, guards) —
-                            // those must show red, not a green 'Готово'.
+                            // those must show red, not the green success pill.
                             entry.status = (res && typeof res === 'object' && typeof res.error === 'string' && res.error.trim())
                                 ? 'error'
                                 : 'done';
@@ -1002,16 +1004,16 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
                     }
                 };
 
-                // Параллельно всё, кроме ask_user — его резолвер DOM-синглтон и он
-                // останавливает цикл до ответа человека, параллелить его нельзя.
+                // Everything in parallel except ask_user — its resolver is a DOM
+                // singleton that blocks the loop until the human answers; it cannot be parallelized.
                 await Promise.all(roundEntries.filter(e => e.name !== 'ask_user').map(execEntry));
                 for (const entry of roundEntries.filter(e => e.name === 'ask_user')) {
                     await execEntry(entry);
                 }
                 _updateLiveUI();
 
-                // Stop, нажатый во время исполнения инструментов: не запускаем
-                // следующий раунд — выходим с тем, что успели накопить.
+                // Stop pressed while tools are executing: do not start the next
+                // round — exit with whatever has been accumulated so far.
                 if (state.generationStopped || !genCoord.isCurrent(run)) break;
 
                 if (nativeTools) {
@@ -1030,11 +1032,11 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
                             _round: round,
                         });
                     }
-                    // Компакция (паттерн Anthropic clear_tool_uses): результаты всех раундов,
-                    // кроме последнего исполненного, сжимаются в плейсхолдер. Свежий раунд
-                    // обязан остаться verbatim — иначе модель не увидит результаты, ради
-                    // которых вызывала инструменты. assistant.tool_calls не трогаем: API
-                    // требует пары tool_calls → tool-сообщение.
+                    // Compaction (Anthropic clear_tool_uses pattern): results of all
+                    // rounds except the last executed one collapse into a placeholder.
+                    // The freshest round must stay verbatim — otherwise the model never
+                    // sees the results it called the tools for. assistant.tool_calls
+                    // untouched: the API requires tool_calls → tool-message pairs.
                     for (const m of nativeHistory) {
                         if (m.role === 'tool' && m._round < round - 1) {
                             m.content = `[${m._toolName}: result removed from context to save tokens]`;
@@ -1051,8 +1053,8 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
 
                     extraHistory.push({ role: 'user', content: `<tool_results>\n${toolResultsText}\n</tool_results>\n\nCONTINUE your response using these results. Write exactly where you left off.`, _round: round });
 
-                    // Компакция как в native-ветке: свежие результаты обязательны,
-                    // более старые раунды сжимаются в плейсхолдер.
+                    // Compaction as in the native branch: fresh results are mandatory,
+                    // older rounds collapse into a placeholder.
                     for (const eh of extraHistory) {
                         if (eh._round !== undefined && eh._round < round - 1) {
                             eh.content = `[tool results from round ${eh._round + 1} removed from context to save tokens]`;
@@ -1091,10 +1093,10 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
                     if (streamContentEl) streamContentEl.appendChild(cursor2);
                 }, nativeTools);
 
-                // Пустой continuation (ни текста, ни новых вызовов) — типичный обрыв
-                // после тривиального результата тула (например, пустой лорбук): модель
-                // молча останавливается, и финальным текстом остаётся голый tool_call-блок.
-                // Даём модели один шанс продолжить с явной подсказкой.
+                // Empty continuation (no text, no new calls) — a typical stall after a
+                // trivial tool result (e.g. an empty lorebook): the model silently stops
+                // and the final text is a bare tool_call block. Give the model one chance
+                // to continue with an explicit nudge.
                 if (nextResult !== null
                     && !String(nextResult.text || '').trim()
                     && !(nextResult.toolCalls || []).length
@@ -1126,10 +1128,10 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
                 });
 
                 if (nextResult === null) {
-                    // Сбой стрима раунда: фазовое восстановление (паттерн OpenCode
-                    // session runner). Не началось — повтор как есть; началось —
-                    // частичный текст сохраняется и продолжается с места обрыва.
-                    // Ретрай не расходует toolsMaxRounds.
+                    // Round stream failure: phased recovery (OpenCode session-runner
+                    // pattern). Nothing streamed — retry as-is; something streamed —
+                    // keep the partial text and continue from the break point.
+                    // The retry does not consume toolsMaxRounds.
                     const plan = planStreamRecovery({
                         resultNull: true,
                         partialLen: lastRoundPartialText.trim().length,
@@ -1161,8 +1163,8 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
                     }
                 }
                 if (nextResult === null) {
-                    // Stop посреди раунда: сохраняем настримленный кусок раунда,
-                    // иначе он был бы виден на экране, но потерян в сохранённом тексте.
+                    // Stop mid-round: keep the streamed round piece, otherwise it
+                    // would be visible on screen yet lost from the saved text.
                     if (lastRoundPartialText.trim()) accumulatedText += '\n\n' + lastRoundPartialText;
                     result = { text: accumulatedText, reasoning: accumulatedReasoning };
                     break;
@@ -1181,10 +1183,10 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
                 result = { text: accumulatedText, reasoning: accumulatedReasoning };
             }
 
-            // Раунды исчерпаны (или модель упорно молчит), а текста так и нет:
-            // один финальный проход БЕЗ инструментов. Результаты тулов
-            // подкладываем вручную — _tcTemp-сообщения из истории уже вычищены,
-            // и без них модель не смогла бы ответить по существу.
+            // Rounds exhausted (or the model keeps stalling) with still no text:
+            // one final pass WITHOUT tools. Tool results are injected manually —
+            // the _tcTemp history messages are already cleaned, and without them
+            // the model could not answer on the merits.
             if (result !== null && state.activeToolCalls.length
                 && !stripToolCallsFromText(result.text || '').trim()
                 && !state.generationStopped && genCoord.isCurrent(run)) {
@@ -1207,8 +1209,8 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
             }
         }
 
-        // Страховка от «тихого» завершения: инструменты отработали, а текста модель
-        // так и не написала — сообщение не должно рендериться пустым.
+        // Guard against a "silent" completion: the tools ran but the model never
+        // wrote any text — the message must not render empty.
         if (result !== null && state.activeToolCalls.length && !stripToolCallsFromText(result.text || '').trim()) {
             _dbgAdd('GEN_EMPTY_FINAL_TEXT', { toolCalls: state.activeToolCalls.map(t => t.name) });
             result.text = (result.text || '') + '\n\n_Модель завершила ответ, не написав текст после вызова инструментов. Попробуйте переспросить или повторить запрос._';
@@ -1218,7 +1220,7 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
             failReasoningPill('ОБРЫВ');
             if (streamMsgId && isStreaming && streamAccumText) {
                 const msg = session.messages.find(m => m.id === streamMsgId);
-                // Сбой (не Stop — тот вышел раньше): частичный текст честно помечаем.
+                // Failure (not Stop — that exits earlier): honestly mark the partial text.
                 const orphanPartial = !state.generationStopped
                     ? streamAccumText + '\n\n_⚠ Ответ оборван из-за сбоя соединения._'
                     : streamAccumText;
@@ -1294,9 +1296,9 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
         // content:'' persists into the bucket on the next save.
         if (streamMsgId) {
             const idx = session.messages.findIndex(m => m.id === streamMsgId);
-            // BUG-6: при обрыве соединения (чужой AbortError) частичный ответ
-            // сохраняем как сообщение — паритет со Stop и watchdog, чтобы
-            // настримленный текст не пропадал вместе с плейсхолдером.
+            // On a connection drop (foreign AbortError) the partial reply is kept as
+            // a message — parity with Stop and the watchdog, so the streamed text
+            // does not vanish together with the placeholder.
             if (idx >= 0 && !session.messages[idx].content && streamAccumText) {
                 session.messages[idx].content = streamAccumText;
                 session.messages[idx].reasoning = streamAccumReasoning || null;
@@ -1345,14 +1347,14 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
         failReasoningPill('ОБРЫВ');
         showGenerationError(err);
     } finally {
-        // Сбой/стоп посреди tool-раунда: временные tool-сообщения вычищаем из
-        // живой сессии — на диск они и так не попадают (_stripTempMessages),
-        // но в памяти переживали ошибку и рендерились как обычные сообщения.
+        // Failure/stop mid tool-round: temp tool messages are purged from the live
+        // session — they never hit disk anyway (_stripTempMessages), but in memory
+        // they survived the error and rendered as ordinary messages.
         if (session.messages?.some(m => m._tcTemp)) session.messages = session.messages.filter(m => !m._tcTemp);
         // Stale tool chips after Stop/error: success clears them, error paths
         // did not — guarded so a zombie run's finally never wipes a newer run's.
         if (genCoord.isCurrent(run)) state.activeToolCalls = [];
-        // Зомби-генерация (после смены чата) не трогает флаги новой генерации.
+        // A zombie generation (after a chat switch) must not touch the new generation's flags.
         if (genCoord.endRun(run)) {
             state.generating = false;
             setGeneratingState(false);
@@ -1395,7 +1397,7 @@ export async function runContinue(session, targetMsgId) {
     let isStreaming = false;
     let streamAccumContinuation = '';
     const originalContent = targetMsg.content;
-    // RAF throttle (см. runGenerate для обоснования).
+    // RAF throttle (see runGenerate for the rationale).
     let _contRafScheduled = false;
     let _contPendingText = null;
     let streamRenderer = null;
@@ -1404,7 +1406,7 @@ export async function runContinue(session, targetMsgId) {
     if (targetEl) streamContentEl = targetEl.querySelector('.scp-msg-content');
 
     const cleanupCursor = () => {
-        // Аналогично runGenerate: сброс pending RAF при cleanup.
+        // Same as runGenerate: reset pending RAF on cleanup.
         _contRafScheduled = false;
         _contPendingText = null;
         if (streamRenderer) { streamRenderer.destroy(); streamRenderer = null; }
@@ -1474,8 +1476,8 @@ export async function runContinue(session, targetMsgId) {
     };
 
     try {
-        // Продолжение идёт без tools-цикла: не рекламуем инструменты в промпте,
-        // иначе модель пытается их звать и обрезается GEN_TOOL_CALL_CUT посреди текста.
+        // Continuation runs without the tools loop: tools are not advertised in the
+        // prompt, otherwise the model tries to call them and gets cut by GEN_TOOL_CALL_CUT mid-text.
         const fullMessages = await assembleMessages(session, settings, CONTINUE_PROMPT, null, { noTools: true });
         const fullPromptText = fullMessages.map(m => typeof m.content === 'string' ? m.content
             : (Array.isArray(m.content) ? m.content.filter(p => p.type === 'text').map(p => p.text).join('\n') : '')).join('\n');
@@ -1514,9 +1516,9 @@ export async function runContinue(session, targetMsgId) {
         if (isMaxTokens) {
             toastr.warning('Генерация остановлена: достигнут лимит максимальных токенов ответа.', EXT_DISPLAY, { timeOut: 10000 });
         }
-        // Пустое продолжение (reasoning без текста — «пустой успех» провайдера):
-        // без предупреждения пользователь видит нажатие-в-пустоту, как в инциденте
-        // 01:15 из дебаг-лога. Присоединённый одиночный пробел склейки не считается.
+        // Empty continuation (reasoning without text — the provider's "empty success"):
+        // without a warning the user sees a click into the void. A joined single
+        // glue space does not count.
         if (!continuation.trim() && combined.trimEnd().length <= originalContent.trimEnd().length + 1) {
             toastr.warning('⚠ ИИ не вернул продолжение (пустой ответ). Попробуйте ещё раз.', EXT_DISPLAY, { timeOut: 10000 });
         }

@@ -25,10 +25,10 @@ import { createStreamRenderer } from '.././ui/render/stream-renderer.js';
 import { postProcessToolCalls, executeAskUser } from '.././features/feature-tools-ui.js';
 import { playCompletionSound } from '.././ui/ui-widgets.js';
 
-// ─── Журнал «последних отправленных» запросов (инспектор) ───
-// Ключи с секретами вымываются по имени поля; длинные строки (base64-вложения)
-// схлопываются в размер. Ключи API ST живут в заголовках — сюда они не попадают,
-// регулярка подстраховывает custom-эндпоинты.
+// ─── Journal of last outgoing requests (inspector) ───
+// Secret-bearing keys are redacted by field name; long strings (base64
+// attachments) collapse to a size. ST API keys live in headers — they never
+// reach this journal; the regex is a safety net for custom endpoints.
 const _SECRET_KEY_RE = /pass(word)?$|password|secret|(^|_)token$|api[_-]?key|authorization/i;
 
 export function redactRequestBody(v, depth = 0) {
@@ -54,14 +54,17 @@ export function logOutgoingRequest(url, body) {
     } catch (_) {}
 }
 
-// ни попадать в журнал инспектора, ни получать переписанное тело.
+// Generation backend endpoints. Request bodies here are rewritten on the fly
+// (reasoning_effort normalization etc.); caption-image is logged but never rewritten.
 const _GEN_BACKEND_RE = /\/api\/backends\/(chat-completions|text-completions)\/(generate|caption-image)(?:\?|$)/;
+// SSE-generating endpoints only: stream observation must not touch caption-image.
+const _GEN_STREAM_RE = /\/api\/backends\/(chat-completions|text-completions)\/generate(?:\?|$)/;
 
 let _fetchPatchDepth = 0;
 let _fetchPatchOrig = null;
 
 export function _patchFetchForGeneration() {
-    if (_fetchPatchDepth++ > 0) return; // внешний вызов уже пропатчил
+    if (_fetchPatchDepth++ > 0) return; // outer call already patched
     _fetchPatchOrig = window.fetch;
     window.fetch = async function(...args) {
         const requestUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url ? args[0].url : '');
@@ -109,7 +112,7 @@ export function _unpatchFetchForGeneration() {
     }
 }
 
-// ask_user ждёт живого человека: без внешних гвардов неотправленный ответ или
-// чат-свитч оставляли runGenerate висеть навсегда с залипшим state.generating.
+// ask_user waits for a live human: without external guards an unsent answer or
+// a chat switch left runGenerate hanging forever with state.generating stuck.
 const ASK_USER_TIMEOUT_MS = 300000;
 

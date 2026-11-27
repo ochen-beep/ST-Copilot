@@ -142,14 +142,14 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
 
     let cursorEl = null;
     const cleanupCursor = () => {
-        // Сброс pending RAF (см. api.js — тот же мотив).
+        // Reset pending RAF (see api.js — same rationale).
         _regenRafScheduled = false;
         _regenPendingArgs = null;
         if (streamRenderer) { streamRenderer.destroy(); streamRenderer = null; }
         if (cursorEl?.parentNode) cursorEl.remove();
         cursorEl = null;
     };
-    // RAF throttle стриминга (см. runGenerate в api.js — тот же приём).
+    // RAF throttle for streaming (see runGenerate in api.js — same technique).
     let _regenRafScheduled = false;
     let _regenPendingArgs = null;
     let streamRenderer = null;
@@ -170,7 +170,7 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
             let procText = /```memory-update/i.test(text) ? stripMemoryBlock(text) : text;
             let tcIndex = 0;
 
-            // Контент первым: toolCalls соответствуют фенсам контента (см. _renderMsgBodyContent).
+            // Content first: toolCalls map to content fences (see _renderMsgBodyContent).
             if (/```tool_call/i.test(procText)) {
                 const resC = extractToolCallPlaceholders(procText, tcIndex);
                 procText = resC.text;
@@ -217,10 +217,10 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
         const tempSession = { ...session, messages: session.messages.filter(m => m.id !== msgId) };
         if (!apiMod) throw new Error("API module not loaded");
         
-        // Регенерация с tools-мини-циклом (макс. 2 раунда): полностью без тула
-        // регенерация не могла отвечать на tool-зависимые запросы (preset editing
-        // и т.п.) — модель видела инструкции без списка инструментов и заикалась.
-        // GEN_START держит путь в дебаг-логе наравне с runGenerate/runContinue.
+        // Regen with a tools mini-loop (max 2 rounds): without tools at all the
+        // regeneration could not answer tool-dependent requests (preset editing
+        // etc.) — the model saw instructions without a tool list and stuttered.
+        // GEN_START keeps the path in the debug log on par with runGenerate/runContinue.
         const toolsForRegen = settings.toolsEnabled !== false;
         const builtMessages = await apiMod.assembleMessages(tempSession, settings, null, null, { noTools: !toolsForRegen });
         // Same text-only flattening as runGenerate: array content (attachments)
@@ -356,7 +356,7 @@ export function scrollToBottom() {
     if (!c) return;
     state.userScrolledUp = false;
     
-    // Делаем несколько попыток скролла, если окно еще не отрендерилось (например, при загрузке страницы)
+    // Retry scrolling a few times when the window is not rendered yet (e.g. page load)
     const tryScroll = (attempts = 0) => {
         if (c.offsetHeight > 0) {
             c.scrollTop = c.scrollHeight;
@@ -369,7 +369,7 @@ export function scrollToBottom() {
 
 export function saveScrollPosition() {
     const c = document.getElementById('scp-messages');
-    // Сохраняем позицию ТОЛЬКО если окно сейчас открыто и отрендерено
+    // Save the position ONLY if the window is currently open and rendered
     if (c && c.offsetHeight > 0) {
         state.savedScrollTop = c.scrollTop;
     }
@@ -419,13 +419,13 @@ export function setupMessagesScrollTracking() {
 }
 
 /**
- * Копирование блоков кода одним делегированным обработчиком.
+ * Code-block copying via a single delegated handler.
  *
- * Делегирование обязательно: кнопки создаются строкой в renderMarkdown и
- * пересоздаются на каждом `innerHTML =` (стриминг, свайпы, правка сообщения),
- * поэтому прямой addEventListener на кнопку терялся бы вместе с узлом.
- * Текст берём из textContent <code> — сущности уже распарсены браузером,
- * а подсветка поиска оборачивает совпадения в <mark>, не меняя textContent.
+ * Delegation is mandatory: the buttons are built as strings in renderMarkdown and
+ * recreated on every `innerHTML =` (streaming, swipes, message editing), so a
+ * direct addEventListener on the button would die with the node.
+ * Text comes from <code> textContent — entities are already parsed by the browser,
+ * and search highlight wraps matches in <mark> without changing textContent.
  */
 export function setupCodeBlockActions() {
     const c = document.getElementById('scp-messages');
@@ -447,8 +447,8 @@ export function setupCodeBlockActions() {
         const prev = label.textContent;
         label.textContent = 'Скопировано';
         btn.classList.add('copied');
-        // К следующему чанку стрима узла может уже не быть в DOM — таймер при этом
-        // отрабатывает вхолостую, поэтому просто проверяем isConnected.
+        // By the next stream chunk the node may already be gone from the DOM — the
+        // timer would fire for nothing, so just check isConnected.
         setTimeout(() => {
             if (!btn.isConnected) return;
             label.textContent = prev;
@@ -548,7 +548,7 @@ export function handleEdit(wrapEl, msg) {
     ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
     autoResize(ta); ta.addEventListener('input', () => autoResize(ta));
 
-    // Правка reasoning у ответов reasoning-моделей — отдельным полем под ответом.
+    // Editing reasoning of reasoning-model replies — a separate field under the reply.
     let reasonTa = null;
     if (msg.role !== 'user' && msg.reasoning) {
         const rl = document.createElement('div');
@@ -590,10 +590,10 @@ export function handleEdit(wrapEl, msg) {
         const nc = document.createElement('div');
         nc.className = 'scp-msg-content';
 
-        // Однопроходное обнаружение proposal-блоков. Важное отличие от createMsgEl:
-        // здесь каждая ветка всё равно делает `.remove()` устаревшей карточки, если
-        // блок отсутствует, поэтому мы обязательно вызываем парсер по флагу
-        // (результат может быть null/[]), а не skip целиком — это сохраняет cleanup.
+        // Single-pass proposal-block discovery. Key difference from createMsgEl:
+        // every branch here still `.remove()`s the stale card when its block is
+        // absent, so the parser must be called per flag (the result may be null/[])
+        // rather than skipped entirely — that keeps the cleanup intact.
         const flags = discoverProposalBlocks(textToRender);
         const lbChanges = flags.lb ? parseLBChangesFromText(textToRender) : null;
         const charChanges = flags.char ? parseCharChangesFromText(textToRender) : null;
@@ -769,5 +769,5 @@ export async function handleDelete(wrapEl, msg) {
     if (!session.messages.length) renderSession(session);
 }
 
-// Окно ленивого рендера: длинные сессии рендерятся последними N сообщениями,
-// старые подгружаются кнопкой. На payload это не влияет — только DOM.
+// Lazy-render window: long sessions render the last N messages, older ones load
+// via a button. This does not affect the payload — DOM only.

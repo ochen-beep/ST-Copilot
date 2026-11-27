@@ -29,9 +29,9 @@ export function _dbgSnapshotSettings() {
 
 export function _dbgDiffSettings() {
     if (!DBG_STATE.snapshot) return;
-    // Троттлинг: saveSettings() вызывается до нескольких раз за генерацию,
-    // полный stringify всех ключей на каждый вызов — лишняя работа.
-    // Изменения за окно троттлинга не теряются: снапшот обновляется только здесь.
+    // Throttle: saveSettings() runs up to several times per generation; a full
+    // stringify of every key per call is wasted work. Changes within the throttle
+    // window are not lost: the snapshot only updates here.
     const now = Date.now();
     if (now - _lastDiffTs < 1000) return;
     _lastDiffTs = now;
