@@ -24,6 +24,10 @@ export const state = {
     // Stop flag that outlives abortController: the controller is nulled after
     // every callGenerate, so Stop between tool rounds used to get lost without it.
     generationStopped: false,
+    // Token of the live generation run (genCoord.beginRun). The fetch-patch SSE
+    // observer stamps GEN_HTTP_TAIL with it: the observer fires outside the run's
+    // scope, so it cannot receive the token as a parameter.
+    lastGenRunToken: null,
     htmlBlockCounter: 0,
     htmlBlockRegistry: new Map(),
     tokenCountCache: new Map(),

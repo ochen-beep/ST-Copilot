@@ -3,6 +3,7 @@ import { state } from '../state.js';
 import { getSettings, saveSettings, getCurrentSession, saveSessionsToMetadata, deleteMsg, truncateAfter, truncateFrom, expandMacros, getEffectiveSettings, getBindingKey, initChatBucket, isMessageStarred, toggleStarMessage } from '../session.js';
 import { _dbgAdd } from '../utils/util-debug.js';
 import { genCoord } from '../utils/util-coordinator.js';
+import { getLastHttpTail } from '../api/request-inspector.js';
 import { escHtml, autoResize, showCustomDialog, copyText } from '../utils/util-dom.js';
 import { getCharInfo } from '../utils/util-st.js';
 
@@ -228,7 +229,9 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
         const fullPromptText = builtMessages.map(m => typeof m.content === 'string' ? m.content
             : (Array.isArray(m.content) ? m.content.filter(p => p.type === 'text').map(p => p.text).join('\n') : '')).join('\n');
         const tokensIn = await apiMod.estimateTokens(fullPromptText);
+        const genStartTs = Date.now();
         _dbgAdd('GEN_START', {
+            run: run.token,
             src: settings.connectionSource,
             profile: settings.connectionProfileId || null,
             maxTokens: settings.maxTokens,
@@ -242,6 +245,12 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
         cleanupCursor();
 
         if (result === null) {
+            _dbgAdd('GEN_INTERRUPTED', {
+                run: run.token,
+                path: 'swipe-regen',
+                stopped: state.generationStopped,
+                durationMs: Date.now() - genStartTs,
+            });
             msgData.swipes.pop();
             msgData.swipeIndex = msgData.swipes.length - 1;
             msgData.content = msgData.swipes[msgData.swipeIndex]?.content || '';
@@ -270,7 +279,7 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
                         entry.result = { error: userMessage };
                         entry.status = 'error';
                     }
-                    _dbgAdd('TOOL_EXECUTED', { toolName: entry.name, status: entry.status, ms: 0 });
+                    _dbgAdd('TOOL_EXECUTED', { run: run.token, toolName: entry.name, status: entry.status, ms: 0 });
                 }
                 regenToolCalls.push(...entries);
                 const toolResultsText = entries.map(e => `<tool_result name="${e.name}" status="${e.status}">\n${typeof e.result === 'string' ? e.result : JSON.stringify(e.result, null, 2)}\n</tool_result>`).join('\n');
@@ -304,9 +313,26 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
         recordStat(SM.regen);
         updateMsgCount(session);
         if (uiWdgMod) uiWdgMod.playCompletionSound();
+        // Terminal-event parity with runGenerate: the swipe path used to end
+        // silently on success, interruption and error alike.
+        _dbgAdd('GEN_DONE', {
+            run: run.token,
+            path: 'swipe-regen',
+            chars: fullText?.length || 0,
+            hasReasoning: !!fullReasoning,
+            tokensOut,
+            durationMs: Date.now() - genStartTs,
+            finishReason: getLastHttpTail()?.finishReason ?? null,
+        });
 
     } catch(err) {
         cleanupCursor();
+        _dbgAdd('GEN_ERROR', {
+            run: run.token,
+            path: 'swipe-regen',
+            msg: err?.message || String(err),
+            stack: err?.stack,
+        });
         msgData.swipes.pop();
         msgData.swipeIndex = msgData.swipes.length - 1;
         msgData.content = msgData.swipes[msgData.swipeIndex]?.content || '';

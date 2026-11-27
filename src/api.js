@@ -27,7 +27,7 @@ import { postProcessToolCalls, executeAskUser } from './features/feature-tools-u
 import { playCompletionSound } from './ui/ui-widgets.js';
 
 import { buildSystemContent, assembleMessages, estimateTokens, getMainChatSlice, _buildAiContextForHistoryMsg, formatPayloadAsText } from './api/prompt-builder.js';
-import { redactRequestBody, logOutgoingRequest, _patchFetchForGeneration, _unpatchFetchForGeneration } from './api/request-inspector.js';
+import { redactRequestBody, logOutgoingRequest, _patchFetchForGeneration, _unpatchFetchForGeneration, getLastHttpTail } from './api/request-inspector.js';
 
 export { buildSystemContent, assembleMessages, estimateTokens, getMainChatSlice, _buildAiContextForHistoryMsg, formatPayloadAsText, _computeSystemPromptSignature } from './api/prompt-builder.js';
 export { redactRequestBody, logOutgoingRequest } from './api/request-inspector.js';
@@ -254,19 +254,47 @@ async function _callGenerateInner(session, settings, pendingText, onChunk, nativ
                 const reader = res.body.getReader();
                 const decoder = new TextDecoder("utf-8");
                 let buffer = "";
+                // Direct-to-provider fetch (bypasses ST backends, so the fetch-patch
+                // SSE observer never sees it): track the same aggregate locally.
+                const customStartTs = Date.now();
+                let customChunks = 0;
+                let customBytes = 0;
+                let customTtfbMs = null;
+                let customSeenDone = false;
+                let customParseErrors = 0;
+                const emitCustomTail = (endReason) => {
+                    _dbgAdd('GEN_HTTP_TAIL', {
+                        run: state.lastGenRunToken ?? null,
+                        path: 'custom',
+                        endReason,
+                        seenDone: customSeenDone,
+                        chunks: customChunks,
+                        bytes: customBytes,
+                        ttfbMs: customTtfbMs,
+                        durationMs: Date.now() - customStartTs,
+                        parseErrors: customParseErrors || undefined,
+                    });
+                };
 
                 while (true) {
-                    if (abort.signal.aborted) { if (state.abortController === abort) state.abortController = null; return null; }
+                    if (abort.signal.aborted) { if (state.abortController === abort) state.abortController = null; emitCustomTail('aborted'); return null; }
                     const { done, value } = await reader.read();
-                    if (done) break;
-                    
+                    if (done) { emitCustomTail('closed'); break; }
+
+                    customBytes += value?.byteLength || 0;
+                    if (customChunks === 0) customTtfbMs = Date.now() - customStartTs;
+                    customChunks++;
+
                     buffer += decoder.decode(value, { stream: true });
                     const lines = buffer.split('\n');
-                    buffer = lines.pop(); 
+                    buffer = lines.pop();
 
                     for (const line of lines) {
                         const l = line.trim();
-                        if (!l || l.startsWith(':') || l === 'data: [DONE]') continue;
+                        if (!l || l.startsWith(':') || l === 'data: [DONE]') {
+                            if (l === 'data: [DONE]') customSeenDone = true;
+                            continue;
+                        }
                         if (l.startsWith('data: ')) {
                             try {
                                 const data = JSON.parse(l.slice(6));
@@ -284,10 +312,11 @@ async function _callGenerateInner(session, settings, pendingText, onChunk, nativ
                                     const rMs = reasoningDone && data._finalReasoningMs ? data._finalReasoningMs : (reasoningStartMs !== null ? performance.now() - reasoningStartMs : null);
                                     onChunk(text, reasoning, rMs, reasoningDone);
                                 }
-                            } catch (e) {}
+                            } catch (e) { customParseErrors++; }
                         }
                     }
                 }
+                if (customParseErrors > 0) _dbgAdd('GEN_SSE_PARSE_ERRORS', { count: customParseErrors });
             } else {
                 const data = await res.json();
                 const ext = deepExtract(data);
@@ -303,6 +332,14 @@ async function _callGenerateInner(session, settings, pendingText, onChunk, nativ
             // signal) is not swallowed — rethrow to the error handler, otherwise
             // the request died silently: no reply, no dialog, partial text lost.
             if (abort.signal.aborted) return null;
+            if (useStream) {
+                _dbgAdd('GEN_HTTP_TAIL', {
+                    run: state.lastGenRunToken ?? null,
+                    path: 'custom',
+                    endReason: 'error',
+                    msg: e?.message || String(e),
+                });
+            }
             throw e;
         }
 
@@ -579,6 +616,7 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
     // bookkeeping; the mini-try keeps a pre-try throw (settings/DOM) from
     // leaking state.generating (the stuck-flag incident class).
     const run = genCoord.beginRun();
+    state.lastGenRunToken = run.token;
     state.generating = true;
     state.generationStopped = false;
     state.activeToolCalls = [];
@@ -789,7 +827,10 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
             : (Array.isArray(m.content) ? m.content.filter(p => p.type === 'text').map(p => p.text).join('\n') : '')).join('\n');
         const tokensIn = await estimateTokens(fullPromptText);
 
+        const genStartTs = Date.now();
         _dbgAdd('GEN_START', {
+            run: run.token,
+            path: 'generate',
             src: settings.connectionSource,
             profile: settings.connectionProfileId || null,
             maxTokens: settings.maxTokens,
@@ -994,7 +1035,7 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
                         }
                         // Successful executions were invisible in the debug log —
                         // the interruption diagnosis needs the full per-tool trail.
-                        _dbgAdd('TOOL_EXECUTED', { toolName: entry.name, status: entry.status, ms: Math.round(performance.now() - t0) });
+                        _dbgAdd('TOOL_EXECUTED', { run: run.token, toolName: entry.name, status: entry.status, ms: Math.round(performance.now() - t0) });
                         if (entry.status === 'done') executedToolFingerprints.add(fingerprint);
                     } catch (e) {
                         const { kind, userMessage } = classifyToolError(e);
@@ -1218,6 +1259,16 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
 
         if (result === null) {
             failReasoningPill('ОБРЫВ');
+            // All callGenerate retries exhausted without any throw: the reply died
+            // quietly. Without this event the path left no trace in the debug log
+            // at all — the message got marked and that was it.
+            _dbgAdd('GEN_INTERRUPTED', {
+                run: run.token,
+                path: 'generate',
+                stopped: state.generationStopped,
+                partialChars: streamAccumText?.length || 0,
+                durationMs: Date.now() - genStartTs,
+            });
             if (streamMsgId && isStreaming && streamAccumText) {
                 const msg = session.messages.find(m => m.id === streamMsgId);
                 // Failure (not Stop — that exits earlier): honestly mark the partial text.
@@ -1287,7 +1338,14 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
         if (tokensOut > 0) recordStat(SM.tokOut, tokensOut);
 
         playCompletionSound();
-        _dbgAdd('GEN_DONE', { chars: fullText?.length || 0, hasReasoning: !!fullReasoning, tokensOut });
+        _dbgAdd('GEN_DONE', {
+            run: run.token,
+            chars: fullText?.length || 0,
+            hasReasoning: !!fullReasoning,
+            tokensOut,
+            durationMs: Date.now() - genStartTs,
+            finishReason: getLastHttpTail()?.finishReason ?? null,
+        });
 
     } catch (err) {
         cleanupCursor();
@@ -1341,7 +1399,7 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
             inputEl.value = userText;
         }
 
-        _dbgAdd('GEN_ERROR', { msg: err?.message || String(err), stack: err?.stack, round: genToolRound, accumulatedChars: accumulatedText.length });
+        _dbgAdd('GEN_ERROR', { run: run.token, msg: err?.message || String(err), stack: err?.stack, round: genToolRound, accumulatedChars: accumulatedText.length });
         console.error(`[${EXT_DISPLAY}] Generation failed:`, err);
 
         failReasoningPill('ОБРЫВ');
@@ -1377,6 +1435,7 @@ export async function runContinue(session, targetMsgId) {
     if (!targetMsg || targetMsg.role !== 'assistant') return;
 
     const run = genCoord.beginRun();
+    state.lastGenRunToken = run.token;
     state.generating = true;
     state.generationStopped = false;
     state.activeToolCalls = [];
@@ -1484,7 +1543,10 @@ export async function runContinue(session, targetMsgId) {
         
         const tokensIn = await estimateTokens(fullPromptText);
 
+        const genStartTs = Date.now();
         _dbgAdd('CONTINUE_START', {
+            run: run.token,
+            path: 'continue',
             src: settings.connectionSource,
             maxTokens: settings.maxTokens,
             streaming: settings.forceStreaming,
@@ -1538,7 +1600,7 @@ export async function runContinue(session, targetMsgId) {
 
         updateMsgCount(session);
         playCompletionSound();
-        _dbgAdd('CONTINUE_DONE', { chars: continuation?.length || 0, tokensOut });
+        _dbgAdd('CONTINUE_DONE', { run: run.token, chars: continuation?.length || 0, tokensOut, durationMs: Date.now() - genStartTs });
 
     } catch (err) {
         cleanupCursor();
@@ -1549,7 +1611,7 @@ export async function runContinue(session, targetMsgId) {
             }
             return;
         }
-        _dbgAdd('GEN_ERROR', { msg: err?.message || String(err), stack: err?.stack });
+        _dbgAdd('GEN_ERROR', { run: run.token, path: 'continue', msg: err?.message || String(err), stack: err?.stack });
         console.error(`[${EXT_DISPLAY}] Continuation failed:`, err);
 
         showGenerationError(err);
