@@ -1059,45 +1059,50 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
         userScrolledUp: false,
         savedScrollTop: 0,
         abortController: null,
-        // Последние реальные тела запросов (после подстановок ST), секреты вымыты.
-        // Только для инспектора «Отправленные»; кап 5, в персистентность не уходит.
+        // Last real request bodies (after ST substitutions), secrets redacted.
+        // Inspector ("Sent") only; capped at 5, never persisted.
         requestLog: [],
-        // Флаг остановки, живущий дольше abortController: контроллер зануляется после
-        // каждого callGenerate, поэтому Stop между tool-раундами без этого флага терялся.
+        // Stop flag that outlives abortController: the controller is nulled after
+        // every callGenerate, so Stop between tool rounds used to get lost without it.
         generationStopped: false,
+        // Token of the live generation run (genCoord.beginRun). The fetch-patch SSE
+        // observer stamps GEN_HTTP_TAIL with it: the observer fires outside the run's
+        // scope, so it cannot receive the token as a parameter.
+        lastGenRunToken: null,
         htmlBlockCounter: 0,
         htmlBlockRegistry: new Map(),
         tokenCountCache: new Map(),
         tokenCountPromises: new Map(),
 
-        // Кэш системного промпта buildSystemContent() с dirty-flag инвалидацией.
-        // buildSystemContent фактически пересобирает async лорбук-контекст (fetch WI на
-        // каждую активную книгу), и в типовой одной генерации он вызывается минимум дважды
-        // (assembleMessages для fullPromptText и сама отправка). Кэшируем Promise, чтобы:
-        //   - между инвалидациями пересборка шла ровно 1 раз за эпоху;
-        //   - конкурентные вызовы делали 1 асинхронную работу, а не N.
+        // buildSystemContent() system prompt cache with dirty-flag invalidation.
+        // buildSystemContent actually rebuilds async lorebook context (a WI fetch per
+        // active book) and a typical single generation calls it at least twice
+        // (assembleMessages for fullPromptText and the actual send). The Promise is
+        // cached so that:
+        //   - between invalidations the rebuild runs exactly once per epoch;
+        //   - concurrent calls do 1 async job instead of N.
         //   _systemPromptCache        : Promise<string> | null
-        //   _systemPromptSig          : 8-симв. hex подпись relevant-inputs (лёгкая страховка
-        //                                от забытого invalidate; см. _computeSystemPromptSignature
-        //                                в api.js).
-        //   _systemPromptDirty        : true → следующий вызов точно пересоберёт промпт.
-        //   _systemPromptEpoch        : монотонно растёт на каждой инвалидации (отладка/метрики).
+        //   _systemPromptSig          : 8-char hex signature of relevant inputs (light
+        //                                guard against a forgotten invalidate; see
+        //                                _computeSystemPromptSignature in api.js).
+        //   _systemPromptDirty        : true → the next call definitely rebuilds the prompt.
+        //   _systemPromptEpoch        : grows monotonically on each invalidation (debug/metrics).
         systemPromptCache: null,
         systemPromptSig: null,
         systemPromptDirty: true,
         systemPromptEpoch: 0,
 
-        // Сообщение/прогресс последней инвалидации (для _dbgAdd в invalidate-обёртке).
+        // Message/progress of the last invalidation (for _dbgAdd in the invalidate wrapper).
         systemPromptInvalidateReason: 'init'
     };
 
     /**
-     * Поднимает dirty-флаг кэша системного промпта и обнуляет закэшированный Promise.
-     * Дёргано точечно из тех мест, что меняют любой вход, формирующий системный промпт:
-     * настройки, памяти, активные лорбуки, чат/персонаж, выбор сессии, bucket load/recovery.
-     * Безопасна для повторного вызова; возраст _epoch растёт при каждом вызове.
+     * Sets the system prompt cache dirty flag and drops the cached Promise.
+     * Called point-wise from every place that changes any input shaping the system
+     * prompt: settings, memories, active lorebooks, chat/character, session pick,
+     * bucket load/recovery. Safe to call repeatedly; _epoch age grows each call.
      *
-     * @param {string} [reason] — короткое описание источника инвалидации (для _dbgAdd).
+     * @param {string} [reason] — short description of the invalidation source (for _dbgAdd).
      */
     function invalidateSystemPromptCache(reason = 'unspec') {
         state.systemPromptDirty = true;
@@ -1108,12 +1113,12 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
     }
 
     /**
-     * Чистая функция принятия решения о применении кэша системного промпта.
-     * Экспортирована отдельно, чтобы можно было unit-тестировать логику не подтягивая
-     * ST-контекст и не запуская пересборку промпта.
+     * Pure decision function for applying the system prompt cache.
+     * Exported separately so the logic can be unit-tested without pulling in the
+     * ST context or triggering a prompt rebuild.
      *
-     * @param {object} st        — state-объект (с _systemPromptCache/_systemPromptSig/_systemPromptDirty)
-     * @param {string} curSig    — подпись текущих входов, вычисленная до вызова кэша
+     * @param {object} st        — state object (with _systemPromptCache/_systemPromptSig/_systemPromptDirty)
+     * @param {string} curSig    — signature of the current inputs, computed before the cache call
      * @returns {{useCache: boolean, reason: string}}
      */
     function decideSystemPromptCache(st, curSig) {
@@ -1336,9 +1341,9 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
 
     function _dbgDiffSettings() {
         if (!DBG_STATE.snapshot) return;
-        // Троттлинг: saveSettings() вызывается до нескольких раз за генерацию,
-        // полный stringify всех ключей на каждый вызов — лишняя работа.
-        // Изменения за окно троттлинга не теряются: снапшот обновляется только здесь.
+        // Throttle: saveSettings() runs up to several times per generation; a full
+        // stringify of every key per call is wasted work. Changes within the throttle
+        // window are not lost: the snapshot only updates here.
         const now = Date.now();
         if (now - _lastDiffTs < 1000) return;
         _lastDiffTs = now;
@@ -1391,6 +1396,37 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
         }
     }
 
+    // Dump-side request-log redaction: bodies were secret-redacted at capture time,
+    // but message/prompt content is RP data — collapse it to sizes so the dump can
+    // be shared in issue reports without leaking the roleplay. Field whitelist, not
+    // a blacklist: unknown body fields stay out of the dump.
+    function _redactRequestLogDump(log) {
+        try {
+            return (log || []).map(e => {
+                const b = e.body || {};
+                const out = {
+                    ts: e.ts,
+                    url: e.url,
+                    status: e.status,
+                    contentType: e.contentType,
+                    reqId: e.reqId,
+                    model: b.model,
+                    max_tokens: b.max_tokens,
+                    stream: b.stream,
+                };
+                if (Array.isArray(b.messages)) {
+                    out.messages = b.messages.map(m => ({
+                        role: m?.role,
+                        chars: typeof m?.content === 'string' ? m.content.length
+                            : (m?.content == null ? 0 : JSON.stringify(m.content).length),
+                    }));
+                }
+                if (typeof b.prompt === 'string') out.promptChars = b.prompt.length;
+                return out;
+            });
+        } catch (_) { return null; }
+    }
+
     function dbgDownload() {
         const ctx = SillyTavern.getContext();
         
@@ -1427,6 +1463,29 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
         const allExts = Object.keys(ctx.extensionSettings || {}).filter(k => k !== 'disabledExtensions' && typeof ctx.extensionSettings[k] === 'object');
         const enabledExtensions = allExts.filter(ext => !disabledExts.includes(ext));
 
+        // The generation used the COPILOT connection profile (settings.connectionProfileId),
+        // which differs from the active ST profile above — dump its config too, otherwise
+        // the connection a failed request actually went through is missing from the dump.
+        let copilotProfileData = null;
+        try {
+            const copilotSettings = getSettings();
+            if (copilotSettings.connectionSource === 'profile' && copilotSettings.connectionProfileId) {
+                const found = profiles.find(p =>
+                    p.id === copilotSettings.connectionProfileId || p.name === copilotSettings.connectionProfileId
+                );
+                if (found) {
+                    copilotProfileData = JSON.parse(JSON.stringify(found));
+                    if (copilotProfileData['secret-id']) copilotProfileData['secret-id'] = '***REDACTED***';
+                }
+            }
+        } catch (_) {}
+
+        let lastApiError = null;
+        try {
+            const e = window.last_api_error;
+            if (e) lastApiError = typeof e === 'object' ? JSON.stringify(e).slice(0, 2000) : String(e).slice(0, 2000);
+        } catch (_) {}
+
         const stEnv = {
             stVersion: document.getElementById('st_version')?.textContent?.trim() || document.querySelector('.drawer-version')?.textContent?.trim() || window.system_version || 'unknown',
             userAgent: navigator.userAgent,
@@ -1441,6 +1500,9 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
             hasActiveSessionOverrides: hasSessionOverrides(),
             activeConnectionProfile: activeProfileName,
             activeConnectionProfileData: activeProfileData,
+            copilotConnectionProfileData: copilotProfileData,
+            lastApiError,
+            requestLog: _redactRequestLogDump(state.requestLog),
             connectionProfiles: profiles.map(p => ({
                 id: p.id,
                 name: p.name,
@@ -13117,6 +13179,1988 @@ ${resultHtml}
     // Single shared instance: generation ownership is process-wide.
     const genCoord = createGenerationCoordinator();
 
+    function _getSummaryceptionSummary() {
+        try {
+            const ctx = SillyTavern.getContext();
+            if (ctx.extensionSettings?.summaryception?.enabled === false) return null;
+            const store = ctx.chatMetadata?.summaryception;
+            if (!store || !Array.isArray(store.layers)) return null;
+            const snippets = [];
+            for (let i = store.layers.length - 1; i >= 1; i--) {
+                const layer = store.layers[i];
+                if (layer && layer.length) snippets.push(...layer.map(sn => sn.text).filter(Boolean));
+            }
+            if (store.layers[0] && store.layers[0].length) {
+                snippets.push(...store.layers[0].map(sn => sn.text).filter(Boolean));
+            }
+            if (!snippets.length) return null;
+            const summaryText = snippets.join(' ');
+            const template = ctx.extensionSettings?.summaryception?.injectionTemplate || '<summary>\n{{summary}}\n</summary>';
+            // Function replacer: '$' sequences in summary text ($&, $', $`) must not
+            // be interpreted as replacement patterns.
+            return template.replace('{{summary}}', () => summaryText).trim();
+        } catch(_) {}
+        return null;
+    }
+
+    let _regexModule = false; // false = not tried yet; null = previous attempt failed
+
+    async function loadRegexModule() {
+        // null retries on every call: a failed import() resolves from the module
+        // map cache, so this stays cheap, and it recovers when the regex extension
+        // appears mid-session after a load-order race.
+        if (_regexModule) return _regexModule;
+        try {
+            _regexModule = await import('/scripts/extensions/regex/engine.js');
+        } catch (e) {
+            _regexModule = null;
+        }
+        return _regexModule;
+    }
+
+    async function applyRegexIfEnabled(text, isUser, depth) {
+        if (!getEffectiveSettings().applyRegexToContext) return text;
+        try {
+            const mod = await loadRegexModule();
+            if (!mod?.getRegexedString) return text;
+            const placement = isUser
+                ? (mod.regex_placement?.USER_INPUT ?? 1)
+                : (mod.regex_placement?.AI_OUTPUT ?? 2);
+            const params = { isPrompt: true };
+            if (typeof depth === 'number') params.depth = depth;
+            const result = mod.getRegexedString(text, placement, params);
+            const resolved = (result instanceof Promise) ? await result : result;
+            return (typeof resolved === 'string') ? resolved : text;
+        } catch (e) {
+            return text;
+        }
+    }
+
+    // Widgets: quick-prompts bar, icon picker and the shared preset dropdown /
+    // preset-manager builders. Split out of ui-widgets.js (now a re-export
+    // facade); sounds/changelog/favorites and the context inspector live in
+    // sibling submodules.
+    // ─── Quick Prompts ───────────────────────────────────────────────────────────
+
+    function renderQuickPromptsBar() {
+        const bar = document.getElementById('scp-qp-bar');
+        const toggleBtn = document.getElementById('scp-qp-toggle-btn');
+        if (!bar) return;
+        const s = getSettings();
+        const prompts = s.quickPrompts || [];
+        const visible = s.quickPromptsVisible && prompts.length > 0;
+
+        bar.innerHTML = '';
+        for (const qp of prompts) {
+            const btn = document.createElement('button');
+            btn.className = 'scp-qp-chip';
+            const truncTitle = qp.text.length > 100 ? qp.text.slice(0, 100) + '…' : qp.text;
+            btn.title = truncTitle;
+            btn.innerHTML = `<span class="scp-qp-icon">${escHtml(qp.icon || '⚡')}</span><span class="scp-qp-label">${escHtml(qp.label || '')}</span>`;
+            btn.addEventListener('click', () => {
+                const input = document.getElementById('scp-input');
+                if (!input) return;
+                input.value = qp.text;
+                autoResize(input);
+                input.focus();
+                recordStat(SM.qp);
+            });
+            bar.appendChild(btn);
+        }
+
+        if (visible) {
+            bar.classList.add('scp-qp-bar--open');
+        } else {
+            bar.classList.remove('scp-qp-bar--open');
+        }
+        if (toggleBtn) toggleBtn.classList.toggle('active', s.quickPromptsVisible);
+    }
+
+    let _qpIconPickerEl = null;
+
+    function showQPIconPicker(anchorEl, currentIcon, onSelect) {
+        if (_qpIconPickerEl && _qpIconPickerEl.__anchor === anchorEl) { 
+            _qpIconPickerEl.remove(); 
+            _qpIconPickerEl = null; 
+            return; 
+        }
+        if (_qpIconPickerEl) { _qpIconPickerEl.remove(); _qpIconPickerEl = null; }
+        
+        const pop = document.createElement('div');
+        pop.className = 'scp-qp-icon-picker';
+        pop.__anchor = anchorEl;
+
+        for (const emoji of QP_ICON_POOL) {
+            const btn = document.createElement('button');
+            btn.className = `scp-qp-icon-option${emoji === currentIcon ? ' active' : ''}`;
+            btn.textContent = emoji;
+            btn.addEventListener('click', () => { onSelect(emoji); pop.remove(); _qpIconPickerEl = null; });
+            pop.appendChild(btn);
+        }
+        document.body.appendChild(pop);
+        _qpIconPickerEl = pop;
+        const rect = anchorEl.getBoundingClientRect();
+        pop.style.cssText = `position:fixed;z-index:2147483060;top:${rect.bottom + 4}px;left:${rect.left}px`;
+        requestAnimationFrame(() => {
+            const pr = pop.getBoundingClientRect();
+            if (pr.right > window.innerWidth - 8) pop.style.left = `${window.innerWidth - pr.width - 8}px`;
+            if (pr.bottom > window.innerHeight - 8) pop.style.top = `${rect.top - pr.height - 6}px`;
+        });
+        const onOut = e => {
+            if (!pop.contains(e.target) && e.target !== anchorEl) {
+                pop.remove(); _qpIconPickerEl = null;
+                document.removeEventListener('mousedown', onOut, true);
+            }
+        };
+        setTimeout(() => document.addEventListener('mousedown', onOut, true), 0);
+    }
+
+    // ─── Preset Dropdown ───────────────────────────────────────────
+
+    let _activePresetPanel = null;
+
+    function openPresetDropdown(triggerEl, groups, onSelect, opts = {}) {
+        const { placeholder = 'Поиск…', width = 320, emptyText = 'Здесь пусто' } = opts;
+
+        if (_activePresetPanel) {
+            _activePresetPanel.remove();
+            _activePresetPanel = null;
+            triggerEl.classList.remove('open');
+            return;
+        }
+
+        triggerEl.classList.add('open');
+
+        const panel = document.createElement('div');
+        panel.className = 'scp-pdd-panel';
+        panel.style.width = `${width}px`;
+        _activePresetPanel = panel;
+
+        const allItems = groups.flatMap(g => g.items);
+
+        if (allItems.length > 6) {
+            const sw = document.createElement('div');
+            sw.className = 'scp-pdd-search-wrap';
+            const si = document.createElement('input');
+            si.type = 'text'; si.placeholder = placeholder;
+            si.className = 'scp-pdd-search';
+            si.addEventListener('input', () => renderContent(si.value.trim().toLowerCase()));
+            sw.appendChild(si);
+            panel.appendChild(sw);
+            setTimeout(() => si.focus(), 60);
+        }
+
+        const listEl = document.createElement('div');
+        listEl.className = 'scp-pdd-list';
+        panel.appendChild(listEl);
+
+        const renderContent = (q = '') => {
+            listEl.innerHTML = '';
+            let totalShown = 0;
+            groups.forEach(group => {
+                const filtered = q
+                    ? group.items.filter(it => it.name.toLowerCase().includes(q) || (it.preview || '').toLowerCase().includes(q))
+                    : group.items;
+                if (!filtered.length) return;
+                totalShown += filtered.length;
+                if (group.label) {
+                    const hdr = document.createElement('div');
+                    hdr.className = 'scp-pdd-group-label';
+                    hdr.textContent = group.label;
+                    listEl.appendChild(hdr);
+                }
+                filtered.forEach(item => {
+                    const row = document.createElement('div');
+                    row.className = 'scp-pdd-item';
+                    const top = document.createElement('div');
+                    top.className = 'scp-pdd-item-top';
+                    const name = document.createElement('span');
+                    name.className = 'scp-pdd-item-name';
+                    name.textContent = item.name;
+                    top.appendChild(name);
+                    if (item.badge) {
+                        const b = document.createElement('span');
+                        b.className = `scp-pdd-badge scp-pdd-badge--${item.badge}`;
+                        b.textContent = item.badge;
+                        top.appendChild(b);
+                    }
+                    row.appendChild(top);
+                    if (item.preview) {
+                        const prev = document.createElement('div');
+                        prev.className = 'scp-pdd-item-preview';
+                        prev.textContent = item.preview;
+                        row.appendChild(prev);
+                    }
+                    row.addEventListener('click', () => {
+                        onSelect(item.value, item.name, item);
+                        closePresetPanel();
+                    });
+                    listEl.appendChild(row);
+                });
+            });
+            if (!totalShown) {
+                const empty = document.createElement('div');
+                empty.className = 'scp-pdd-empty';
+                empty.textContent = q ? 'Нет результатов' : emptyText;
+                listEl.appendChild(empty);
+            }
+        };
+
+        renderContent();
+        document.body.appendChild(panel);
+
+        const rect = triggerEl.getBoundingClientRect();
+        panel.style.cssText += `;position:fixed;z-index:2147483060;top:${rect.bottom + 5}px;left:${rect.left}px;max-width:calc(100vw - 16px)`;
+        requestAnimationFrame(() => {
+            const pr = panel.getBoundingClientRect();
+            if (pr.right > window.innerWidth - 8) panel.style.left = `${window.innerWidth - pr.width - 8}px`;
+            if (pr.bottom > window.innerHeight - 8) panel.style.top = `${rect.top - pr.height - 5}px`;
+        });
+
+        setTimeout(() => {
+            const onOut = e => {
+                if (!panel.contains(e.target) && e.target !== triggerEl) {
+                    closePresetPanel();
+                    document.removeEventListener('mousedown', onOut, true);
+                }
+            };
+            document.addEventListener('mousedown', onOut, true);
+        }, 0);
+    }
+
+    function closePresetPanel() {
+        if (_activePresetPanel) { _activePresetPanel.remove(); _activePresetPanel = null; }
+        document.querySelectorAll('.scp-pdd-trigger.open, .scp-preset-mgr-trigger.open')
+            .forEach(el => el.classList.remove('open'));
+    }
+
+    function buildPromptPresetManager(containerEl, getTextFn, setTextFn, dictKey = 'promptPresets') {
+        if (!containerEl) return;
+        containerEl.innerHTML = '';
+        const s = getSettings();
+        if (!s[dictKey]) s[dictKey] = {};
+
+        let _activeName = '';
+        let _activeSource = '';
+
+        const bar = document.createElement('div');
+        bar.className = 'scp-preset-mgr-bar';
+
+        const trigger = document.createElement('button');
+        trigger.type = 'button';
+        trigger.className = 'scp-preset-mgr-trigger';
+        trigger.innerHTML = `<span class="scp-pmt-label">Выберите пресет…</span><svg class="scp-pmt-chevron" xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>`;
+
+        const labelEl = trigger.querySelector('.scp-pmt-label');
+
+        const setActive = (name, source) => {
+            _activeName = name;
+            _activeSource = source;
+            labelEl.textContent = name || 'Выберите пресет…';
+            trigger.classList.toggle('scp-pmt--has-value', !!name);
+            updateBtnStates();
+        };
+
+        const buildGroups = () => {
+            const groups = [];
+            const profileItems = Object.keys(s.profiles || {})
+                .filter(n => s.profiles[n].systemPrompt)
+                .map(n => ({
+                    name: n,
+                    value: s.profiles[n].systemPrompt,
+                    preview: (s.profiles[n].systemPrompt || '').replace(/\s+/g, ' ').slice(0, 80),
+                    badge: 'profile',
+                    _source: 'profile',
+                }));
+            if (profileItems.length) groups.push({ label: 'Из профилей', items: profileItems });
+
+            const customItems = Object.keys(s[dictKey])
+                .map(n => ({
+                    name: n,
+                    value: s[dictKey][n],
+                    preview: (s[dictKey][n] || '').replace(/\s+/g, ' ').slice(0, 80),
+                    badge: 'custom',
+                    _source: 'custom',
+                }));
+            if (customItems.length) groups.push({ label: 'Пользовательские пресеты', items: customItems });
+            return groups;
+        };
+
+        trigger.addEventListener('click', () => {
+            const groups = buildGroups();
+            openPresetDropdown(trigger, groups, (value, name, item) => {
+                setTextFn(value);
+                setActive(name, item._source || 'custom');
+            }, { placeholder: 'Поиск пресетов…', width: 360, emptyText: 'Пресеты ещё не сохранены' });
+        });
+
+        const mkBtn = (icon, title, cls, cb) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = `scp-preset-mgr-btn${cls ? ' ' + cls : ''}`;
+            b.title = title;
+            b.innerHTML = `<i class="fa-solid fa-${icon}"></i>`;
+            b.addEventListener('click', cb);
+            return b;
+        };
+
+        const saveBtn = mkBtn('floppy-disk', 'Сохранить пресет', '', async () => {
+            if (_activeName && _activeSource === 'custom') {
+                s[dictKey][_activeName] = getTextFn();
+                saveSettings$1();
+                toastr.success(`Пресет «${escHtml(_activeName)}» сохранён`, EXT_DISPLAY);
+            } else {
+                const name = await showCustomDialog({ type: 'prompt', title: 'Сохранить пресет промпта', message: 'Имя пресета:', placeholder: 'Мой пресет' });
+                if (!name?.trim()) return;
+                s[dictKey][name.trim()] = getTextFn();
+                saveSettings$1();
+                setActive(name.trim(), 'custom');
+                toastr.success(`Пресет «${escHtml(name.trim())}» сохранён`, EXT_DISPLAY);
+            }
+        });
+
+        const renameBtn = mkBtn('pen', 'Переименовать выбранный пользовательский пресет', '', async () => {
+            if (!_activeName || _activeSource !== 'custom') { toastr.info('Сначала выберите пользовательский пресет.', EXT_DISPLAY); return; }
+            const newName = await showCustomDialog({ type: 'prompt', title: 'Переименовать пресет', message: 'Новое имя:', defaultValue: _activeName });
+            if (!newName?.trim() || newName.trim() === _activeName) return;
+            s[dictKey][newName.trim()] = s[dictKey][_activeName];
+            delete s[dictKey][_activeName];
+            saveSettings$1();
+            setActive(newName.trim(), 'custom');
+        });
+
+        const deleteBtn = mkBtn('trash', 'Удалить выбранный пользовательский пресет', 'danger', async () => {
+            if (!_activeName || _activeSource !== 'custom') { toastr.info('Удалять можно только пользовательские пресеты.', EXT_DISPLAY); return; }
+            const ok = await showCustomDialog({ type: 'confirm', title: 'Удалить пресет', message: `Удалить «${_activeName}»?` });
+            if (!ok) return;
+            delete s[dictKey][_activeName];
+            saveSettings$1();
+            setActive('', '');
+        });
+
+        const updateBtnStates = () => {
+            const isCustom = !!_activeName && _activeSource === 'custom';
+            renameBtn.disabled = !isCustom;
+            deleteBtn.disabled = !isCustom;
+            renameBtn.style.opacity = isCustom ? '1' : '0.35';
+            deleteBtn.style.opacity = isCustom ? '1' : '0.35';
+        };
+        updateBtnStates();
+
+        bar.appendChild(trigger);
+        bar.appendChild(saveBtn);
+        bar.appendChild(renameBtn);
+        bar.appendChild(deleteBtn);
+        containerEl.appendChild(bar);
+    }
+
+    function buildQPSetManager(containerEl, onSetLoaded) {
+        if (!containerEl) return;
+        containerEl.innerHTML = '';
+        const s = getSettings();
+        if (!s.quickPromptSets) s.quickPromptSets = {};
+
+        let _activeName = s.activeQuickPromptSet || '';
+
+        const bar = document.createElement('div');
+        bar.className = 'scp-preset-mgr-bar';
+
+        const trigger = document.createElement('button');
+        trigger.type = 'button';
+        trigger.className = 'scp-preset-mgr-trigger';
+        const getLabel = name => {
+            if (!name) return 'Выберите набор…';
+            const count = (s.quickPromptSets[name] || []).length;
+            return `${name}  (${count})`;
+        };
+        trigger.innerHTML = `<span class="scp-pmt-label">${escHtml(getLabel(_activeName))}</span><svg class="scp-pmt-chevron" xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>`;
+
+        const labelEl = trigger.querySelector('.scp-pmt-label');
+
+        const setActive = name => {
+            _activeName = name;
+            labelEl.textContent = getLabel(name);
+            trigger.classList.toggle('scp-pmt--has-value', !!name);
+            updateBtnStates();
+        };
+
+        const buildGroups = () => {
+            const items = Object.keys(s.quickPromptSets).map(name => ({
+                name,
+                value: name,
+                preview: `${(s.quickPromptSets[name] || []).length} prompts: ` +
+                    (s.quickPromptSets[name] || []).map(q => `${q.icon || '⚡'} ${q.label}`).join(', ').slice(0, 80),
+                badge: name === s.activeQuickPromptSet ? 'active' : null,
+            }));
+            return [{ label: items.length ? 'Сохранённые наборы' : null, items }];
+        };
+
+        trigger.addEventListener('click', () => {
+            openPresetDropdown(trigger, buildGroups(), (value) => {
+                if (!s.quickPromptSets[value]) return;
+                s.quickPrompts = JSON.parse(JSON.stringify(s.quickPromptSets[value]));
+                s.activeQuickPromptSet = value;
+                saveSettings$1();
+                setActive(value);
+                renderQuickPromptsBar();
+                if (onSetLoaded) onSetLoaded();
+                toastr.success(`Набор «${escHtml(value)}» загружен`, EXT_DISPLAY);
+            }, { placeholder: 'Поиск наборов…', width: 340, emptyText: 'Наборы ещё не сохранены. Сохраните один ниже.' });
+        });
+
+        const mkBtn = (icon, title, cls, cb) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = `scp-preset-mgr-btn${cls ? ' ' + cls : ''}`;
+            b.title = title;
+            b.innerHTML = `<i class="fa-solid fa-${icon}"></i>`;
+            b.addEventListener('click', cb);
+            return b;
+        };
+
+        const saveBtn = mkBtn('floppy-disk', 'Сохранить текущие промпты в активный набор (или новый)', '', async () => {
+            let name = _activeName;
+            if (!name) {
+                name = await showCustomDialog({ type: 'prompt', title: 'Сохранить набор промптов', message: 'Имя набора:', placeholder: 'Мой набор' });
+                if (!name?.trim()) return;
+                name = name.trim();
+            }
+            s.quickPromptSets[name] = JSON.parse(JSON.stringify(s.quickPrompts));
+            s.activeQuickPromptSet = name;
+            saveSettings$1();
+            setActive(name);
+            toastr.success(`Набор «${escHtml(name)}» сохранён`, EXT_DISPLAY);
+        });
+
+        const saveAsBtn = mkBtn('plus', 'Сохранить текущие промпты как новый набор', '', async () => {
+            const name = await showCustomDialog({ type: 'prompt', title: 'Новый набор промптов', message: 'Имя набора:', placeholder: 'Мой новый набор' });
+            if (!name?.trim()) return;
+            const n = name.trim();
+            s.quickPromptSets[n] = JSON.parse(JSON.stringify(s.quickPrompts));
+            s.activeQuickPromptSet = n;
+            saveSettings$1();
+            setActive(n);
+            toastr.success(`Набор «${escHtml(n)}» создан`, EXT_DISPLAY);
+        });
+
+        const renameBtn = mkBtn('pen', 'Переименовать выбранный набор', '', async () => {
+            if (!_activeName) { toastr.info('Сначала выберите набор.', EXT_DISPLAY); return; }
+            const newName = await showCustomDialog({ type: 'prompt', title: 'Переименовать набор', message: 'Новое имя:', defaultValue: _activeName });
+            if (!newName?.trim() || newName.trim() === _activeName) return;
+            const n = newName.trim();
+            s.quickPromptSets[n] = s.quickPromptSets[_activeName];
+            delete s.quickPromptSets[_activeName];
+            if (s.activeQuickPromptSet === _activeName) s.activeQuickPromptSet = n;
+            saveSettings$1();
+            setActive(n);
+        });
+
+        const deleteBtn = mkBtn('trash', 'Удалить выбранный набор', 'danger', async () => {
+            if (!_activeName) { toastr.info('Сначала выберите набор.', EXT_DISPLAY); return; }
+            const ok = await showCustomDialog({ type: 'confirm', title: 'Удалить набор', message: `Удалить набор «${_activeName}»?` });
+            if (!ok) return;
+            delete s.quickPromptSets[_activeName];
+            if (s.activeQuickPromptSet === _activeName) s.activeQuickPromptSet = '';
+            saveSettings$1();
+            setActive('');
+        });
+
+        const updateBtnStates = () => {
+            const has = !!_activeName;
+            renameBtn.disabled = !has; renameBtn.style.opacity = has ? '1' : '0.35';
+            deleteBtn.disabled = !has; deleteBtn.style.opacity = has ? '1' : '0.35';
+        };
+        updateBtnStates();
+
+        bar.appendChild(trigger);
+        bar.appendChild(saveBtn);
+        bar.appendChild(saveAsBtn);
+        bar.appendChild(renameBtn);
+        bar.appendChild(deleteBtn);
+        containerEl.appendChild(bar);
+    }
+
+    // Widgets: completion sounds (synth + settings UI), the changelog modal and
+    // the favorites panel. Split out of ui-widgets.js (now a re-export facade);
+    // preset builders and the context inspector live in sibling submodules.
+    // ─── Sounds ─────────────────────────────────────────────────────────────
+
+    const _SOUND_PRESETS = {
+        none:    { label: 'Без звука' },
+        chime:   { label: 'Куранты' },
+        bell:    { label: 'Колокол' },
+        soft:    { label: 'Мягкий сигнал' },
+        digital: { label: 'Цифровой бип' },
+        pop:     { label: 'Поп' },
+    };
+
+    function _synthSound(type, volume = 80) {
+        try {
+            const ctx = new (window.AudioContext || window.webkitAudioContext)();
+            const masterGain = ctx.createGain();
+            masterGain.gain.value = Math.max(0, Math.min(1, volume / 100));
+            masterGain.connect(ctx.destination);
+            const now = ctx.currentTime;
+
+            if (type === 'chime') {
+                [523.25, 659.25, 783.99].forEach((freq, i) => {
+                    const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = freq;
+                    const og = ctx.createGain();
+                    o.connect(og); og.connect(masterGain);
+                    og.gain.setValueAtTime(0, now + i * 0.12);
+                    og.gain.linearRampToValueAtTime(0.18, now + i * 0.12 + 0.02);
+                    og.gain.exponentialRampToValueAtTime(0.001, now + i * 0.12 + 0.5);
+                    o.start(now + i * 0.12); o.stop(now + i * 0.12 + 0.5);
+                });
+            } else if (type === 'bell') {
+                const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = 880;
+                const og = ctx.createGain();
+                o.connect(og); og.connect(masterGain);
+                og.gain.setValueAtTime(0.25, now);
+                og.gain.exponentialRampToValueAtTime(0.001, now + 1.2);
+                o.start(now); o.stop(now + 1.2);
+            } else if (type === 'soft') {
+                const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = 660;
+                const og = ctx.createGain();
+                o.connect(og); og.connect(masterGain);
+                og.gain.setValueAtTime(0, now);
+                og.gain.linearRampToValueAtTime(0.15, now + 0.05);
+                og.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
+                o.start(now); o.stop(now + 0.4);
+            } else if (type === 'digital') {
+                [440, 880].forEach((freq, i) => {
+                    const o = ctx.createOscillator(); o.type = 'square'; o.frequency.value = freq;
+                    const og = ctx.createGain();
+                    o.connect(og); og.connect(masterGain);
+                    og.gain.setValueAtTime(0.08, now + i * 0.07);
+                    og.gain.exponentialRampToValueAtTime(0.001, now + i * 0.07 + 0.12);
+                    o.start(now + i * 0.07); o.stop(now + i * 0.07 + 0.12);
+                });
+            } else if (type === 'pop') {
+                const o = ctx.createOscillator(); o.type = 'sine';
+                o.frequency.setValueAtTime(600, now);
+                o.frequency.exponentialRampToValueAtTime(200, now + 0.1);
+                const og = ctx.createGain();
+                o.connect(og); og.connect(masterGain);
+                og.gain.setValueAtTime(0.22, now);
+                og.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+                o.start(now); o.stop(now + 0.15);
+            }
+            setTimeout(() => ctx.close(), 2000);
+        } catch (_) {}
+    }
+
+    function playCompletionSound(force = false) {
+        const s = getSettings();
+        const soundType = s.completionSound || 'none';
+        const vol = s.completionSoundVolume ?? 80;
+        if (soundType === 'none') return;
+        if (!force && s.completionSoundOnlyWhenUnfocused && document.hasFocus()) return;
+
+        if (soundType.startsWith('custom_') && s.customSounds && s.customSounds[soundType]) {
+            try {
+                const audio = new Audio(s.customSounds[soundType].data);
+                audio.volume = vol / 100;
+                audio.play().catch(() => {});
+            } catch (_) {}
+            return;
+        }
+
+        if (soundType === 'custom' && s.completionSoundData) {
+            try {
+                const audio = new Audio(s.completionSoundData);
+                audio.volume = vol / 100;
+                audio.play().catch(() => {});
+            } catch (_) {}
+            return;
+        }
+        
+        if (_SOUND_PRESETS[soundType] && soundType !== 'none') {
+            _synthSound(soundType, vol);
+        }
+    }
+
+    // ─── Changelog ───────────────────────────────────────────────────────────────
+
+    function buildChangelogHTML() {
+        const current = CHANGELOG[0];
+        const past = CHANGELOG.slice(1);
+
+        const notesHTML = current.notes
+            .map(n => `<li>${n}</li>`)
+            .join('');
+
+        let historyHTML = '';
+        if (past.length) {
+            historyHTML = `<div class="scp-cl-history">` +
+                past.map(entry => {
+                    const li = (entry.notes || []).map(n => `<li>${n}</li>`).join('');
+                    return `<details class="scp-cl-entry">
+                    <summary class="scp-cl-entry-summary">
+                        <span class="scp-cl-entry-ver">v${escHtml(entry.version)}</span>
+                        <span style="flex:1;opacity:.5">${escHtml(entry.date || '')}</span>
+                    </summary>
+                    <div class="scp-cl-entry-body"><ul>${li}</ul></div>
+                </details>`;
+                }).join('') +
+                `</div>`;
+        }
+
+        return `<div class="scp-cl-current">
+        <div class="scp-cl-version-badge">✦ Version ${escHtml(current.version)} ${current.date ? '· ' + escHtml(current.date) : ''}</div>
+        <div class="scp-cl-notes"><ul>${notesHTML}</ul></div>
+    </div>${historyHTML}`;
+    }
+
+    function openChangelog() {
+        const modal = document.getElementById('scp-changelog-modal');
+        if (!modal) return;
+        const body = document.getElementById('scp-changelog-body');
+        if (body) body.innerHTML = buildChangelogHTML();
+        modal.style.display = 'flex';
+        Promise.resolve().then(function () { return uiWindow; }).then(m => m.bringWindowToFront());
+    }
+
+    function closeChangelog() {
+        const modal = document.getElementById('scp-changelog-modal');
+        if (modal) modal.style.display = 'none';
+    }
+
+    function checkChangelogAutoShow() {
+        const s = getSettings();
+        const current = CHANGELOG[0];
+        const currentVersion = current?.version || '';
+        if (s.changelogAutoShow && current?.announce !== false && s.lastSeenVersion !== currentVersion) {
+            s.lastSeenVersion = currentVersion;
+            saveSettings$1();
+            setTimeout(openChangelog, 800);
+        } else if (s.lastSeenVersion !== currentVersion) {
+            s.lastSeenVersion = currentVersion;
+            saveSettings$1();
+        }
+    }
+
+    function setupChangelogListeners() {
+        const modal = document.getElementById('scp-changelog-modal');
+        if (!modal) return;
+        document.getElementById('scp-changelog-close')?.addEventListener('click', closeChangelog);
+        let _mdTarget = null;
+        modal.addEventListener('mousedown', e => { _mdTarget = e.target; });
+        modal.addEventListener('click', e => { if (e.target === modal && _mdTarget === modal) closeChangelog(); });
+    }
+
+    function renderFavoritesPanel() {
+        const listEl = document.getElementById('scp-fav-list');
+        const emptyEl = document.getElementById('scp-fav-empty');
+        if (!listEl) return;
+
+        const starredIds = getStarredMessages();
+        const session = getCurrentSession();
+        const starred = session.messages.filter(m => starredIds.includes(m.id));
+
+        listEl.querySelectorAll('.scp-fav-item').forEach(el => el.remove());
+
+        if (!starred.length) {
+            if (emptyEl) emptyEl.style.display = '';
+            return;
+        }
+        if (emptyEl) emptyEl.style.display = 'none';
+
+        const frag = document.createDocumentFragment();
+        starred.forEach(msg => {
+            const item = document.createElement('div');
+            item.className = 'scp-fav-item';
+            item.dataset.msgId = msg.id;
+
+            const raw = msg.content.replace(/```[\s\S]*?```/g, '[code]').replace(/<[^>]+>/g, '').trim();
+            const preview = raw.length > 140 ? raw.slice(0, 140) + '…' : raw;
+            const roleLabel = msg.role === 'user' ? 'Пользователь' : 'Copilot';
+            const time = new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+            item.innerHTML = `
+            <span class="scp-fav-item-icon">${I.starFill}</span>
+            <div class="scp-fav-item-body">
+                <div class="scp-fav-item-meta">
+                    <span class="scp-fav-item-role">${escHtml(roleLabel)}</span>
+                    <span>${escHtml(time)}</span>
+                </div>
+                <div class="scp-fav-item-text">${escHtml(preview)}</div>
+            </div>
+            <button class="scp-fav-item-remove" title="Убрать из избранного">✕</button>`;
+
+            item.addEventListener('click', e => {
+                if (e.target.classList.contains('scp-fav-item-remove')) return;
+                closeFavoritesPanel();
+                const msgEl = document.querySelector(`.scp-msg[data-id="${msg.id}"]`);
+                if (!msgEl) return;
+                msgEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                requestAnimationFrame(() => {
+                    msgEl.classList.remove('scp-msg-flash');
+                    void msgEl.offsetWidth;
+                    msgEl.classList.add('scp-msg-flash');
+                    msgEl.addEventListener('animationend', () => msgEl.classList.remove('scp-msg-flash'), { once: true });
+                });
+            });
+
+            item.querySelector('.scp-fav-item-remove').addEventListener('click', e => {
+                e.stopPropagation();
+                toggleStarMessage(msg.id);
+                const msgEl = document.querySelector(`.scp-msg[data-id="${msg.id}"]`);
+                if (msgEl) {
+                    msgEl.classList.remove('scp-msg-starred');
+                    const btn = msgEl.querySelector('.scp-msg-btn-star');
+                    if (btn) { btn.classList.remove('starred'); btn.title = 'В избранное'; }
+                }
+                renderFavoritesPanel();
+            });
+
+            frag.appendChild(item);
+        });
+        listEl.appendChild(frag);
+    }
+
+    function openFavoritesPanel() {
+        const panel = document.getElementById('scp-fav-panel');
+        const btn = document.getElementById('scp-fav-btn');
+        if (!panel) return;
+        renderFavoritesPanel();
+        panel.style.display = 'flex';
+        btn?.classList.add('active');
+    }
+
+    function closeFavoritesPanel() {
+        const panel = document.getElementById('scp-fav-panel');
+        const btn = document.getElementById('scp-fav-btn');
+        if (panel) panel.style.display = 'none';
+        btn?.classList.remove('active');
+    }
+
+    function buildSoundSettingsUI(container) {
+        if (!container) return;
+        container.innerHTML = '';
+        const s = getSettings();
+        if (!s.customSounds) s.customSounds = {};
+
+        if (s.completionSoundData && !s.customSounds['custom_legacy']) {
+            s.customSounds['custom_legacy'] = {
+                name: s.completionSoundFileName || 'Унаследованный пользовательский звук',
+                data: s.completionSoundData
+            };
+            if (s.completionSound === 'custom') {
+                s.completionSound = 'custom_legacy';
+            }
+            delete s.completionSoundData;
+            delete s.completionSoundFileName;
+            saveSettings$1();
+        }
+
+        const isSP = container.id === 'scp-sp-sound-settings';
+
+        const typeRow = document.createElement('div');
+        typeRow.className = isSP ? 'scp-sp-field' : '';
+        if (!isSP) typeRow.style.marginTop = '10px';
+        
+        const typeLbl = document.createElement(isSP ? 'label' : 'b');
+        typeLbl.className = isSP ? 'scp-sp-label' : '';
+        if (!isSP) typeLbl.style.fontSize = '12px';
+        typeLbl.textContent = 'Звук завершения';
+        
+        const typeWrap = document.createElement('div');
+        typeWrap.style.cssText = 'display:flex;gap:6px;align-items:center';
+        if (!isSP) typeWrap.style.marginTop = '6px';
+        
+        const typeSel = document.createElement('select');
+        typeSel.className = isSP ? 'scp-sp-select text_pole' : 'text_pole';
+        typeSel.style.flex = '1';
+        
+        const renderDropdown = () => {
+            typeSel.innerHTML = '';
+            
+            const groupPreset = document.createElement('optgroup');
+            groupPreset.label = 'Пресеты';
+            for (const [key, preset] of Object.entries(_SOUND_PRESETS)) {
+                const opt = document.createElement('option');
+                opt.value = key; opt.textContent = preset.label;
+                groupPreset.appendChild(opt);
+            }
+            typeSel.appendChild(groupPreset);
+            
+            if (Object.keys(s.customSounds).length > 0) {
+                const groupCustom = document.createElement('optgroup');
+                groupCustom.label = 'Пользовательские звуки';
+                for (const [key, snd] of Object.entries(s.customSounds)) {
+                    const opt = document.createElement('option');
+                    opt.value = key; opt.textContent = snd.name;
+                    groupCustom.appendChild(opt);
+                }
+                typeSel.appendChild(groupCustom);
+            }
+            
+            typeSel.value = s.completionSound || 'none';
+            if (!typeSel.value) {
+                typeSel.value = 'none';
+                s.completionSound = 'none';
+                saveSettings$1();
+            }
+        };
+        renderDropdown();
+
+        const testBtn = document.createElement('button');
+        testBtn.className = isSP ? 'scp-action-btn' : 'menu_button interactable';
+        testBtn.innerHTML = `<i class="fa-solid fa-play"></i><span>Тест</span>`;
+        if (!isSP) testBtn.style.flex = '0 0 auto';
+        testBtn.addEventListener('click', () => playCompletionSound(true));
+        
+        typeWrap.appendChild(typeSel);
+        typeWrap.appendChild(testBtn);
+        typeRow.appendChild(typeLbl);
+        typeRow.appendChild(typeWrap);
+        container.appendChild(typeRow);
+
+        const customActionsWrap = document.createElement('div');
+        customActionsWrap.style.cssText = isSP ? 'display:flex;gap:6px;margin-top:6px' : 'display:flex;gap:6px;margin-top:6px;align-items:center';
+        
+        const uploadBtn = document.createElement('button');
+        uploadBtn.className = isSP ? 'scp-action-btn' : 'menu_button interactable';
+        uploadBtn.innerHTML = `<i class="fa-solid fa-upload"></i><span>Загрузить свой</span>`;
+        if (!isSP) uploadBtn.style.flex = '1';
+
+        uploadBtn.addEventListener('click', () => {
+            const inp = document.createElement('input');
+            inp.type = 'file'; inp.accept = 'audio/*';
+            inp.onchange = async () => {
+                const file = inp.files?.[0]; if (!file) return;
+                if (file.size > 5 * 1024 * 1024) { toastr.warning('Аудиофайл слишком большой (>5 МБ).', EXT_DISPLAY); return; }
+                
+                const { _fileToDataUrl } = await Promise.resolve().then(function () { return utilDom; });
+                const dataUrl = await _fileToDataUrl(file).catch(() => null);
+                if (!dataUrl) { toastr.error('Не удалось загрузить аудио', EXT_DISPLAY); return; }
+                
+                const s2 = getSettings();
+                const id = 'snd_' + Date.now();
+                s2.customSounds[id] = { name: file.name, data: dataUrl };
+                s2.completionSound = id;
+                saveSettings$1();
+                
+                const allContainers = [document.getElementById('scp-sound-settings'), document.getElementById('scp-sp-sound-settings')].filter(Boolean);
+                allContainers.forEach(c => buildSoundSettingsUI(c));
+            };
+            inp.click();
+        });
+
+        const deleteBtn = document.createElement('button');
+        deleteBtn.className = isSP ? 'scp-action-btn scp-sp-danger-btn' : 'menu_button interactable';
+        deleteBtn.innerHTML = `<i class="fa-solid fa-trash"></i><span>Удалить</span>`;
+        if (!isSP) deleteBtn.style.flex = '1';
+
+        deleteBtn.addEventListener('click', async () => {
+            const val = typeSel.value;
+            if (val.startsWith('custom_')) {
+                const ok = await showCustomDialog({ type: 'confirm', title: 'Удалить звук', message: 'Удалить этот пользовательский звук?' });
+                if (!ok) return;
+                const s2 = getSettings();
+                delete s2.customSounds[val];
+                s2.completionSound = 'none';
+                saveSettings$1();
+                renderDropdown();
+                updateCustomActions();
+                
+                const otherContainers = [document.getElementById('scp-sound-settings'), document.getElementById('scp-sp-sound-settings')].filter(c => c && c !== container);
+                otherContainers.forEach(c => buildSoundSettingsUI(c));
+            }
+        });
+        
+        customActionsWrap.appendChild(uploadBtn);
+        customActionsWrap.appendChild(deleteBtn);
+        container.appendChild(customActionsWrap);
+
+        const updateCustomActions = () => {
+            deleteBtn.style.display = typeSel.value.startsWith('custom_') ? '' : 'none';
+        };
+        updateCustomActions();
+
+        typeSel.addEventListener('change', () => {
+            getSettings().completionSound = typeSel.value;
+            saveSettings$1();
+            updateCustomActions();
+            const otherContainers = [document.getElementById('scp-sound-settings'), document.getElementById('scp-sp-sound-settings')].filter(c => c && c !== container);
+            otherContainers.forEach(c => buildSoundSettingsUI(c));
+        });
+
+        const volRow = document.createElement('div');
+        volRow.className = isSP ? 'scp-sp-field' : '';
+        volRow.style.marginTop = isSP ? '6px' : '10px';
+
+        const volLbl = document.createElement(isSP ? 'label' : 'b');
+        volLbl.className = isSP ? 'scp-sp-label' : '';
+        if (!isSP) volLbl.style.fontSize = '12px';
+        volLbl.textContent = 'Громкость';
+
+        const volWrap = document.createElement('div');
+        volWrap.className = isSP ? 'scp-sp-row' : '';
+        if (!isSP) {
+            volWrap.style.display = 'flex';
+            volWrap.style.alignItems = 'center';
+            volWrap.style.gap = '10px';
+            volWrap.style.marginTop = '6px';
+        }
+
+        const volSlider = document.createElement('input');
+        volSlider.type = 'range'; 
+        volSlider.className = isSP ? 'scp-slider scp-sp-vol-slider' : 'neo-range-slider scp-sp-vol-slider';
+        volSlider.style.flex = '1'; volSlider.min = '0'; volSlider.max = '100';
+        volSlider.value = s.completionSoundVolume ?? 80;
+
+        const volVal = document.createElement('span');
+        volVal.className = 'scp-sp-vol-val';
+        volVal.style.cssText = isSP 
+            ? 'min-width:32px;text-align:right;font-size:11px;color:var(--scp-accent)' 
+            : 'min-width:34px;text-align:right;font-size:12px;color:var(--SmartThemeQuoteColor,#a99bfb)';
+        volVal.textContent = `${volSlider.value}%`;
+        
+        volSlider.addEventListener('input', () => { volVal.textContent = `${volSlider.value}%`; });
+        volSlider.addEventListener('change', () => { 
+            getSettings().completionSoundVolume = parseInt(volSlider.value); 
+            saveSettings$1(); 
+            const otherContainers2 = [document.getElementById('scp-sound-settings'), document.getElementById('scp-sp-sound-settings')].filter(c => c && c !== container);
+            otherContainers2.forEach(c => buildSoundSettingsUI(c));
+        });
+        
+        volWrap.appendChild(volSlider); volWrap.appendChild(volVal);
+        volRow.appendChild(volLbl); volRow.appendChild(volWrap);
+        container.appendChild(volRow);
+    }
+
+    async function buildSystemContent(settings, genOpts = {}) {
+        // noTools-запросы (финальный ответ после исчерпания tool-бюджета) собираются
+        // всегда заново: их промпт отличается от кэшированного отсутствием tools-блока.
+        if (genOpts.noTools) {
+            return _buildSystemContentInner(settings, genOpts);
+        }
+        // Лёгкая синхронная подпись необходимых входов: быстрый FNV-1a над JSON(settings)
+        // + чар/группа/имена + активный список WI-книг. Страхует от редких кейсов, когда
+        // инвалидация не успела вызваться явным образом (см. invalidateSystemPromptCache).
+        const curSig = _computeSystemPromptSignature(settings);
+
+        const decision = decideSystemPromptCache(state, curSig);
+        if (decision.useCache) {
+            // Кэш хранит сам Promise<string>, возвращаем его без await — calling code
+            // (assembleMessages)继续保持 `await buildSystemContent(...)` семантику.
+            return state.systemPromptCache;
+        }
+
+        // miss — пересобираем, закэшируем Promise, чтобы конкурентные вызовы разделили работу.
+        // Note: deliberately assign cache BEFORE awaiting inside promise — иначе второй
+        // конкурентный вызов собрал бы свой Promise, и параллелизм терялся бы.
+        const promise = (async () => {
+            return _buildSystemContentInner(settings);
+        })();
+
+        state.systemPromptCache = promise;
+        state.systemPromptSig = curSig;
+        state.systemPromptDirty = false;
+
+        // При отказе пересборки — не держать посетителей на закэшированном rejected Promise:
+        // чистим кэш, чтобы следующий вызов попробовал снова (а не возвращал ту же ошибку).
+        promise.catch(() => {
+            // Только если это по-прежнему «наш» promise — иначе мы могли быть уже инвалидированы.
+            if (state.systemPromptCache === promise) {
+                invalidateSystemPromptCache('build-failure');
+            }
+        });
+
+        return promise;
+    }
+
+    async function _buildSystemContentInner(settings, genOpts = {}) {
+        let sysPromptRaw = (typeof settings.systemPrompt === 'string' && settings.systemPrompt.trim()) ? settings.systemPrompt : DEFAULT_SYSTEM_PROMPT;
+        const parts = [_ensureWrapped(sysPromptRaw, 'system_prompt')];
+        const charInfo = getCharInfo();
+        const ctx = SillyTavern.getContext();
+
+        if (settings.includeSystemPrompt) {
+            // В st-context.js полей systemPrompt/system_prompt нет — мейн-промпт живёт
+            // в настройках chat completion (oai_settings.system_prompt). Старые ключи
+            // оставлены как fallback для гипотетических форков.
+            const sp = ctx.chatCompletionSettings?.system_prompt
+                || ctx.systemPrompt || ctx.system_prompt || '';
+            if (sp) parts.push(`\n\n<st_system_prompt>\n${sp}\n</st_system_prompt>`);
+        }
+
+        if (ctx.groupId && ctx.groups) {
+            const group = ctx.groups.find(g => g.id === ctx.groupId);
+            if (group && Array.isArray(group.members)) {
+                const memberNames = group.members.map(m => {
+                    const c = ctx.characters.find(char => char.avatar === m);
+                    return c ? c.name : m;
+                }).filter(Boolean);
+                if (memberNames.length > 0) {
+                    parts.push(`\n<chat_group_members>\nThats chat with multiple characters. Current group members: ${memberNames.join(', ')}\n</chat_group_members>`);
+                }
+            }
+        }
+
+        const memoryBlock = buildMemoryContextBlock(settings);
+        if (memoryBlock) parts.push(memoryBlock);
+
+        const lbBlock = await buildLorebookContextBlock(settings);
+        if (lbBlock) parts.push(lbBlock);
+
+        {
+        const editXml = buildCharacterContextBlock(settings);
+        if (ctx.groupId) {
+            if (editXml) parts.push('\n\n' + editXml);
+        } else {
+            let inner = `Name: ${charInfo ? charInfo.name : (ctx.name2 || 'Character')}\n`;
+            if (editXml) inner += '\n' + editXml;
+            parts.push(`\n\n<character_information>\n${inner}\n</character_information>`);
+        }
+    }
+
+        {
+            const userName = ctx.name1 || 'User';
+            let inner = `Name: ${userName}`;
+
+            if (settings.includeUserPersonality) {
+                let hasEvolutia = false;
+                if (settings.useAspectEvolutia) {
+                    const aeUserFields = _getAspectEvolutiaPersonaFields();
+                    if (aeUserFields && aeUserFields.length) {
+                        const aeContent = aeUserFields.map(f => `<evolutia_user_field name="${escHtml(f.name)}">\n${f.content}\n</evolutia_user_field>`).join('\n\n');
+                        inner += `\n${aeContent}`;
+                        hasEvolutia = true;
+                    }
+                }
+                if (!hasEvolutia) {
+                    const personaContent = getUserPersona();
+                    if (personaContent) inner += `\n${personaContent}`;
+                }
+            }
+            parts.push(`\n\n<{{user}}_persona>\n${inner}\n</{{user}}_persona>`);
+        }
+
+        const aiInstructions = buildLBAIInstructions(settings).trim();
+        const charEditDirective = buildCharEditAIInstructions(settings).trim();
+        const chatEditDirective = buildChatEditAIInstructions(settings).trim();
+        const presetEditDirective = buildPresetEditAIInstructions(settings).trim();
+        const memoryAIInstr = buildMemoryAIInstructions(settings).trim();
+        const toolsBlock = genOpts.noTools ? '' : buildToolCallsSystemBlock().trim();
+
+        const modules = [memoryAIInstr, aiInstructions, charEditDirective, chatEditDirective, presetEditDirective, toolsBlock].filter(Boolean);
+        if (modules.length > 0) {
+            const reminder = `\n\n[SYSTEM REMINDER: If you intend to modify anything you MUST write the appropriate structured markdown block containing your instructions. The system strictly relies on these blocks to parse and apply your changes automatically. Simply describing your changes in plain text without outputting the corresponding markdown block will result in failure to apply them.]`;
+            parts.push(`\n\n<modules>\n${modules.join('\n\n')}${reminder}\n</modules>`);
+        }
+
+        return parts.join('\n');
+    }
+
+    /**
+     * Лёгкая синхронная подпись входов, влияющих на системный промпт.
+     * Используется как страховка: сравнивается с прошлой подписью до возврата кэша
+     * (см. decideSystemPromptCache). Чистая функция, экспортирована для тестов.
+     */
+    function _computeSystemPromptSignature(settings) {
+        try {
+            const ctx = (typeof SillyTavern !== 'undefined' && SillyTavern.getContext) ? SillyTavern.getContext() : {};
+            let activeWi = '';
+            try {
+                if (typeof window !== 'undefined' && Array.isArray(window.selected_world_info)) {
+                    activeWi = window.selected_world_info.join(',');
+                }
+            } catch (_) {}
+            const charId = (ctx && ctx.characterId != null) ? String(ctx.characterId) : '';
+            const groupId = (ctx && ctx.groupId != null) ? String(ctx.groupId) : '';
+            const name1 = (ctx && ctx.name1 != null) ? String(ctx.name1) : '';
+            const name2 = (ctx && ctx.name2 != null) ? String(ctx.name2) : '';
+            // settings.stats mutate on every generation (recordStat) and never enter
+            // the prompt: hashing them busts the cache each turn and masks real input
+            // changes. Everything else in settings keeps its dirty-flag net.
+            let settingsJson = '';
+            if (settings && typeof settings === 'object') {
+                const { stats, ...rest } = settings;
+                settingsJson = JSON.stringify(rest);
+            }
+            // Live inputs read at build time with no invalidation hook of their own.
+            const sysPrompt = (settings?.includeSystemPrompt && ctx.chatCompletionSettings?.system_prompt) || '';
+            const persona = getUserPersona() || '';
+            let groupMembers = '';
+            if (groupId && Array.isArray(ctx.groups)) {
+                const g = ctx.groups.find(gr => gr.id === ctx.groupId);
+                if (g && Array.isArray(g.members)) groupMembers = g.members.join(',');
+            }
+            // roleplay_context / lorebook keyword scan read the live chat slice.
+            let sliceSig = '';
+            try {
+                const depth = Math.max(0, parseInt(settings?.contextDepth) || 0);
+                sliceSig = getMainChatSlice(depth).map(m => m.content).join('\u0000');
+            } catch (_) {}
+            return fnv1a32(`${charId}|${groupId}|${name1}|${name2}|${activeWi}|${sysPrompt}|${persona}|${groupMembers}|${sliceSig}|${settingsJson}`);
+        } catch (_) {
+            return '';
+        }
+    }
+
+    function _buildAiContextForHistoryMsg(msg) {
+        try {
+            const swipe = msg.swipes?.[msg.swipeIndex || 0];
+            const lines = swipe?.historyLines || msg.appliedLines || [];
+            const charName = swipe?._charName || msg._charName || null;
+
+            const entries = lines.map(line => {
+                const plain = line.replace(/\*\*/g, '').replace(/`/g, '');
+                const statusMatch = plain.match(/^[✓✕·]\s+(ACCEPTED|REJECTED|DISMISSED[^:]*)/);
+                const status = statusMatch ? statusMatch[1] : 'UNKNOWN';
+                const restMatch = plain.match(/(?:ACCEPTED|REJECTED|DISMISSED[^:]*): (.+)/);
+                const detail = restMatch ? restMatch[1].trim() : plain;
+                return { status, detail };
+            });
+
+            const ctg = msg.isCharEditHistory ? 'character_card_changes' : (msg.isChatEditHistory ? 'chat_messages_edits' : 'lorebook_changes');
+            const obj = { type: 'system_notification', category: ctg, entries };
+            if (charName) obj.character = charName;
+
+            return `${JSON.stringify(obj)}\n\n[System Note: \`${ctg}\` block deleted to save tokens. DO NOT regenerate it. Proceed with user's next request.]`;
+        } catch (_) {
+            return msg.content || '';
+        }
+    }
+
+    function getMainChatSlice(depth) {
+        const ctx = SillyTavern.getContext();
+        if (!ctx.chat) return [];
+        
+        const _incHidden = getEffectiveSettings().includeHiddenMessages;
+        const extractData = (m, i) => ({
+            role: m.is_user ? 'user' : 'assistant',
+            name: m.is_user ? (ctx.name1 || 'User') : (m.name || getCharInfo()?.name || 'Character'),
+            content: typeof m.mes === 'string' ? m.mes : '',
+            chatIndex: i,
+            is_hidden: isMsgHidden(m, _incHidden)
+        });
+
+        try {
+            const sess = getCurrentSession();
+            const picked = sess.pickedChatIndices;
+            if (picked && picked.length > 0) {
+                return picked
+                    .filter(i => i >= 0 && i < ctx.chat.length)
+                    .map(i => extractData(ctx.chat[i], i));
+            }
+        } catch(_) {}
+        
+        if (depth === 0) return [];
+        const total = ctx.chat.length;
+        return ctx.chat.slice(-depth).map((m, i) => extractData(m, total - depth + i));
+    }
+
+    async function assembleMessages(session, settings, pendingUserText, pendingAtts = null, genOpts = {}) {
+        const messages = [{ role: 'system', content: await buildSystemContent(settings, genOpts) }];
+        const depth = Math.max(0, parseInt(settings.contextDepth) || 0);
+        const hasPicked = !!(session.pickedChatIndices && session.pickedChatIndices.length > 0);
+
+        // Сжатая память (Summaryception) инжектится независимо от глубины чата:
+        // при depth=0 (агентный режим) резюме — единственная RP-память в промпте.
+        let summaryText = '';
+        if (settings.includeSummaryception !== false) {
+            const scSummary = _getSummaryceptionSummary();
+            if (scSummary) summaryText = `\n<summary_context>\n${scSummary}\n</summary_context>\n\n`;
+        }
+
+        const slice = (depth > 0 || hasPicked) ? getMainChatSlice(depth) : [];
+        if (slice.length) {
+            const chatTotal = SillyTavern.getContext().chat?.length ?? 0;
+            const processedSlice = await Promise.all(slice.map(async m => ({
+                ...m, content: await applyRegexIfEnabled(m.content, m.role === 'user', chatTotal - m.chatIndex - 1),
+            })));
+            const ctx = SillyTavern.getContext();
+            const visibleSlice = processedSlice.filter(m => !m.is_hidden);
+
+            if (settings.includeAlternateSwipes && visibleSlice.length > 0) {
+                let lastAstMsg = null;
+                for (let i = visibleSlice.length - 1; i >= 0; i--) {
+                    if (visibleSlice[i].role === 'assistant') {
+                        lastAstMsg = visibleSlice[i];
+                        break;
+                    }
+                }
+                if (lastAstMsg) {
+                    const stChatMsg = ctx.chat[lastAstMsg.chatIndex];
+                    if (stChatMsg && Array.isArray(stChatMsg.swipes) && stChatMsg.swipes.length > 1) {
+                        let swipesXml = '<alternate_swipes>\n';
+                        const activeSwipeId = stChatMsg.swipe_id ?? 0;
+                        stChatMsg.swipes.forEach((sw, idx) => {
+                            if (idx === activeSwipeId) return;
+                            const text = typeof sw === 'string' ? sw : (sw.mes || '');
+                            if (text) swipesXml += `<swipe index="${idx}">\n${text}\n</swipe>\n`;
+                        });
+                        swipesXml += '</alternate_swipes>\n';
+                        lastAstMsg.content = swipesXml + lastAstMsg.content;
+                    }
+                }
+            }
+
+            const block = visibleSlice.map(m => {
+                return `<msg index="${m.chatIndex}" role="${m.role === 'user' ? 'user' : 'assistant'}">\n${m.content}\n</msg>`;
+            }).join('\n\n');
+
+            const ctxAttr = hasPicked ? `picked_messages="${visibleSlice.length}"` : `last_messages="${visibleSlice.length}"`;
+            messages.push({
+                role: 'user',
+                content: `<roleplay_context ${ctxAttr}>\n${summaryText}${block}\n\n</roleplay_context>`,
+            });
+            messages.push({ role: 'assistant', content: 'Understood. I have reviewed the current roleplay context. How can I help?' });
+        } else if (summaryText) {
+            // depth=0 без слайса: резюме остаётся в промпте даже в агентном режиме
+            messages.push({ role: 'user', content: `<roleplay_context>\n${summaryText}\n\n</roleplay_context>` });
+            messages.push({ role: 'assistant', content: 'Understood. I have reviewed the current roleplay context. How can I help?' });
+        }
+        const limit = Math.max(1, parseInt(settings.localHistoryLimit) || 50);
+        for (const m of session.messages.slice(-limit)) {
+            let content = m.content;
+            
+            const currentSwipe = m.swipes?.[m.swipeIndex || 0];
+            const hasAttachedHistory = currentSwipe?.historyLines?.length > 0;
+
+            if (m.isLBHistory || m.isCharEditHistory || m.isChatEditHistory) {
+                content = _buildAiContextForHistoryMsg(m);
+                messages.push({ role: 'user', content: _mergeContent(content, m.attachments) });
+            } else {
+                const finalContent = _mergeContent(content, m.attachments);
+                let apiRole = m.role;
+                if (apiRole === 'system') apiRole = 'user';
+
+                const outMsg = { role: apiRole, content: finalContent };
+                // Нативные tool-раунды: assistant.tool_calls и role:'tool' идут в API как есть
+                if (m.tool_calls) outMsg.tool_calls = m.tool_calls;
+                if (m.tool_call_id) outMsg.tool_call_id = m.tool_call_id;
+                messages.push(outMsg);
+
+                if (hasAttachedHistory) {
+                    let cat = 'system_action_results';
+                    const firstLine = currentSwipe.historyLines[0] || '';
+                    if (firstLine.includes('Character') || firstLine.includes('Tags') || firstLine.includes('Description') || firstLine.includes('Personality')) cat = 'character_card_changes';
+                    else if (firstLine.includes('message')) cat = 'chat_messages_edits';
+                    else cat = 'lorebook_changes';
+
+                    const dummy = { appliedLines: currentSwipe.historyLines, isCharEditHistory: cat === 'character_card_changes', isChatEditHistory: cat === 'chat_messages_edits' };
+                    const historyContext = _buildAiContextForHistoryMsg(dummy);
+                    
+                    messages.push({ role: 'user', content: historyContext });
+                }
+            }
+        }
+        if (pendingUserText !== null && pendingUserText !== undefined) {
+            const finalContent = _mergeContent(pendingUserText, pendingAtts);
+            if (finalContent || (Array.isArray(finalContent) && finalContent.length)) {
+                messages.push({ role: 'user', content: finalContent });
+            }
+        }
+
+        for (let m of messages) {
+            if (typeof m.content === 'string') {
+                m.content = await expandOutletsAsync(m.content);
+            } else if (Array.isArray(m.content)) {
+                for (let part of m.content) {
+                    if (part.type === 'text') {
+                        part.text = await expandOutletsAsync(part.text);
+                    }
+                }
+            }
+        }
+
+        return messages;
+    }
+
+    function formatPayloadAsText(messages) {
+        return messages.map(m => {
+            const label = m.role === 'system' ? '■ SYSTEM' : m.role === 'user' ? '▶ USER' : '◀ ASSISTANT';
+            let c = m.content;
+            if (Array.isArray(c)) {
+                c = c.map(part => {
+                    if (part.type === 'text') return part.text;
+                    if (part.type === 'image_url') return `[Image Base64 Attached]`;
+                    return `[Unknown Block]`;
+                }).join('\n');
+            }
+            return `${label}\n${'─'.repeat(50)}\n${c}`;
+        }).join('\n\n');
+    }
+
+    async function estimateTokens(text) {
+        if (!text) return 0;
+        let str = text;
+        if (Array.isArray(text)) {
+            str = text.map(t => t.type === 'text' ? t.text : '').join('\n');
+        }
+
+        // Используем компактный хэш-ключ вместо полной строки-промпта
+        // (для типового промпта в 20k символов это экономит ~5MB+ памяти на 500 кэш-записей).
+        const key = cacheKey(str);
+
+        if (state.tokenCountCache.has(key)) return state.tokenCountCache.get(key);
+        if (state.tokenCountPromises.has(key)) return state.tokenCountPromises.get(key);
+
+        const promise = (async () => {
+            const ctx = SillyTavern.getContext();
+
+            try {
+                if (typeof ctx.getTokenCountAsync === 'function') return await ctx.getTokenCountAsync(str);
+                if (typeof window.getTokenCountAsync === 'function') return await window.getTokenCountAsync(str);
+            } catch (_) {}
+
+            await new Promise(resolve => setTimeout(resolve, 0));
+
+            try {
+                if (typeof ctx.getTokenCount === 'function') return ctx.getTokenCount(str);
+                if (typeof window.getTokenCount === 'function') return window.getTokenCount(str);
+            } catch (_) {}
+
+            try {
+                const res = await fetch('/api/tokencount', {
+                    method: 'POST',
+                    headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ text: str })
+                });
+                if (res.ok) {
+                    const data = await res.json();
+                    if (typeof data.length === 'number') return data.length;
+                    if (typeof data.count === 'number') return data.count;
+                    if (typeof data === 'number') return data;
+                }
+            } catch (_) {}
+
+            return Math.ceil(str.length / 3.5);
+        })();
+
+        state.tokenCountPromises.set(key, promise);
+        try {
+            const count = await promise;
+            if (state.tokenCountCache.size > 500) {
+                const keysToDel = Array.from(state.tokenCountCache.keys()).slice(0, 100);
+                keysToDel.forEach(k => state.tokenCountCache.delete(k));
+            }
+            state.tokenCountCache.set(key, count);
+            return count;
+        } finally {
+            state.tokenCountPromises.delete(key);
+        }
+    }
+
+    // Патчим только собственные генерационные эндпоинты ST: любой другой код
+    // (основной чат, другие расширения), чей запрос попадёт в окно патча, не должен
+
+    // Widgets: the context inspector modal (highlighted prompt preview, block
+    // search, JSON/raw views). Split out of ui-widgets.js (now a re-export
+    // facade); the exported mutable _lastInspectorMessages binding lives here.
+    // ─── Context Inspector ──────────────────────────────────────────────────────
+
+    // Поиск по блокам инспектора: без текстовой хирургии по подсвеченному HTML —
+    // матчим textContent блоков, подсвечиваем блок целиком, Enter/Shift+Enter листают.
+    let _ctxSearchBound = false;
+    let _ctxSearchMatches = [];
+    let _ctxSearchIdx = -1;
+
+    function _ctxSearchApply(query) {
+        const body = document.getElementById('scp-ctx-body');
+        const countEl = document.getElementById('scp-ctx-search-count');
+        if (!body) return;
+        body.querySelectorAll('.scp-ctx-hit').forEach(el => el.classList.remove('scp-ctx-hit', 'scp-ctx-hit-current'));
+        _ctxSearchMatches = [];
+        _ctxSearchIdx = -1;
+
+        const q = (query || '').toLowerCase().trim();
+        if (q) {
+            body.querySelectorAll('.scp-ctx-block').forEach(block => {
+                if ((block.textContent || '').toLowerCase().includes(q)) {
+                    block.classList.add('scp-ctx-hit');
+                    _ctxSearchMatches.push(block);
+                }
+            });
+        }
+        if (countEl) countEl.textContent = q ? `${_ctxSearchMatches.length ? '0' : '0'}/${_ctxSearchMatches.length}` : '';
+    }
+
+    function _ctxSearchGo(dir) {
+        if (!_ctxSearchMatches.length) return;
+        _ctxSearchIdx = (_ctxSearchIdx + dir + _ctxSearchMatches.length) % _ctxSearchMatches.length;
+        _ctxSearchMatches.forEach(el => el.classList.remove('scp-ctx-hit-current'));
+        const cur = _ctxSearchMatches[_ctxSearchIdx];
+        cur.classList.add('scp-ctx-hit-current');
+        const body = document.getElementById('scp-ctx-body');
+        if (body) body.scrollTo({ top: cur.offsetTop - 8, behavior: 'smooth' });
+        const countEl = document.getElementById('scp-ctx-search-count');
+        if (countEl) countEl.textContent = `${_ctxSearchIdx + 1}/${_ctxSearchMatches.length}`;
+    }
+
+    function setupContextSearch() {
+        const input = document.getElementById('scp-ctx-search');
+        if (!input) return;
+        input.value = '';
+        _ctxSearchApply('');
+        if (_ctxSearchBound) return;
+        _ctxSearchBound = true;
+        input.addEventListener('input', () => _ctxSearchApply(input.value));
+        input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') { e.preventDefault(); _ctxSearchGo(e.shiftKey ? -1 : 1); }
+        });
+        document.getElementById('scp-ctx-search-prev')?.addEventListener('click', () => _ctxSearchGo(-1));
+        document.getElementById('scp-ctx-search-next')?.addEventListener('click', () => _ctxSearchGo(1));
+    }
+
+    function _highlightContextText(raw) {
+        const masterRe = /(```[\s\S]*?(?:```|$))|(`[^`\n]*`)|(<\/?([\w:{}_-]+)[^>]*>|<!--[\s\S]*?-->)|(\{\{[^}\n]+\}\})/gi;
+        
+        let m;
+        masterRe.lastIndex = 0;
+        let tempEvents = [];
+        while ((m = masterRe.exec(raw)) !== null) {
+            if (m[1] !== undefined) tempEvents.push({ start: m.index, end: masterRe.lastIndex, type: 'code_block', match: m[1] });
+            else if (m[2] !== undefined) tempEvents.push({ start: m.index, end: masterRe.lastIndex, type: 'inline_code', match: m[2] });
+            else if (m[3] !== undefined) tempEvents.push({ start: m.index, end: masterRe.lastIndex, type: 'tag', match: m[3], tagName: m[4] });
+            else if (m[5] !== undefined) tempEvents.push({ start: m.index, end: masterRe.lastIndex, type: 'macro', match: m[5] });
+        }
+
+        const openStacks = {};
+        const validTags = new Set();
+
+        for (let i = 0; i < tempEvents.length; i++) {
+            const ev = tempEvents[i];
+            if (ev.type === 'tag') {
+                const match = ev.match;
+                if (match.startsWith('<!--') || match.endsWith('/>')) {
+                    validTags.add(ev.start);
+                } else {
+                    const isClose = match.startsWith('</');
+                    const tagName = ev.tagName;
+                    if (!tagName) continue;
+
+                    if (isClose) {
+                        if (openStacks[tagName] && openStacks[tagName].length > 0) {
+                            const openEvIndex = openStacks[tagName].pop();
+                            validTags.add(tempEvents[openEvIndex].start);
+                            validTags.add(ev.start);
+                        }
+                    } else {
+                        if (!openStacks[tagName]) openStacks[tagName] = [];
+                        openStacks[tagName].push(i);
+                    }
+                }
+            }
+        }
+
+        const events = [];
+        for (const ev of tempEvents) {
+            if (ev.type === 'tag' && !validTags.has(ev.start)) continue;
+            events.push([ev.start, ev.end, ev.type, ev.match, ev.tagName]);
+        }
+
+        let html = '', last = 0;
+        const KNOWN = new Set(['system_prompt','character_information','characters','character','lorebook_context','st_system_prompt','persistent_memory','summary_context','lorebook_management','character_management','chat_messages_editing','roleplay_context','entity_definitions','persona_configuration','operational_guidelines','{{user}}_persona', 'tool_calls_system', 'memory_system']);
+        let currentDepth = 0;
+        let emittedAnchors = new Set();
+
+        for (const [start, end, type, match, tagName] of events) {
+            if (start < last) continue;
+            html += escHtml(raw.slice(last, start));
+            
+            if (type === 'tag') {
+                const isClose = match.startsWith('</');
+                const isSelfClose = match.endsWith('/>');
+                const isComment = match.startsWith('<!--');
+
+                let applyDepth;
+                if (isComment || isSelfClose) {
+                    applyDepth = currentDepth;
+                } else if (isClose) {
+                    currentDepth = Math.max(0, currentDepth - 1);
+                    applyDepth = currentDepth;
+                } else {
+                    applyDepth = currentDepth;
+                    currentDepth++;
+                }
+
+                if (!isClose && !isComment && !isSelfClose && tagName) {
+                    if (KNOWN.has(tagName) || tagName.endsWith('_persona')) {
+                        if (!emittedAnchors.has(tagName)) {
+                            emittedAnchors.add(tagName);
+                            html += `<span id="scp-ctx-sec-${tagName}" class="scp-ctx-anchor"></span>`;
+                        }
+                    }
+                }
+                
+                const depthClass = Math.min(applyDepth, 5);
+                html += `<span class="scp-ctx-hl-tag scp-ctx-hl-tag-d${depthClass}">${escHtml(match)}</span>`;
+            } else if (type === 'macro') {
+                html += `<span class="scp-ctx-hl-macro">${escHtml(match)}</span>`;
+            } else if (type === 'code_block' || type === 'inline_code') {
+                html += escHtml(match);
+            }
+            last = end;
+        }
+        html += escHtml(raw.slice(last));
+        return html;
+    }
+
+    function _buildContextInspectorHTML(messages) {
+        const SECTION_LABELS = {
+            'system_prompt': 'Системный промпт',
+            'persistent_memory': 'Постоянная память',
+            'lorebook_context': 'Лорбук',
+            'characters': 'Персонажи',
+            '{{user}}_persona': 'Персона пользователя',
+            'memory_system': 'Управление памятью',
+            'lorebook_management': 'Управление лорбуком',
+            'character_management': 'Управление персонажами',
+            'chat_messages_editing': 'Управление чатом',
+            'tool_calls_system': 'Вызовы инструментов'
+        };
+        const KNOWN_SECS = new Set(Object.keys(SECTION_LABELS));
+        const ALIASES = {
+            'character_information': 'characters',
+            'character': 'characters'
+        };
+        const DISPLAY_ORDER = [
+            'system_prompt',
+            'persistent_memory',
+            'lorebook_context',
+            'characters',
+            '{{user}}_persona',
+            'memory_system',
+            'lorebook_management',
+            'character_management',
+            'chat_messages_editing',
+            'tool_calls_system'
+        ];
+
+        let navHtml = '', bodyHtml = '';
+        let seenSections = new Set();
+        
+        messages.forEach((msg, idx) => {
+            let raw = Array.isArray(msg.content)
+                ? msg.content.map(p => p.type === 'text' ? p.text : '[Image]').join('\n')
+                : (msg.content || '');
+
+            let displayRole = msg.role;
+            if (msg.role === 'user' && raw.includes('"type": "system_notification"')) {
+                displayRole = 'system';
+            }
+
+            const LABELS = { system:'■ SYSTEM', user:'▶ USER', assistant:'◀ ASSISTANT' };
+            const label = (LABELS[displayRole] || displayRole) + (idx > 0 ? ` #${idx}` : '');
+            const blockId = `scp-ctx-b${idx}`;
+
+            navHtml += `<button class="scp-ctx-nav-btn scp-ctx-nav-${displayRole}" data-t="${blockId}">${escHtml(label)}</button>`;
+
+            if (msg.role === 'system') {
+                const tagRe = /<([\w:{}_-]+)[^>]*>/g;
+                let tm;
+                tagRe.lastIndex = 0;
+                let foundMain = [];
+                let foundModules = [];
+
+                while ((tm = tagRe.exec(raw)) !== null) {
+                    let rawTag = tm[1];
+                    let tag = ALIASES[rawTag] ? ALIASES[rawTag] : rawTag;
+                    
+                    const isUserPersona = tag === '{{user}}_persona' || tag.endsWith('_persona');
+                    const key = isUserPersona ? '{{user}}_persona' : tag;
+
+                    if ((KNOWN_SECS.has(key) || isUserPersona) && !seenSections.has(key)) {
+                        seenSections.add(key);
+                        const secLabel = SECTION_LABELS[key] || (isUserPersona ? 'Персона пользователя' : key);
+                        const secId = `scp-ctx-sec-${rawTag}`;
+                        
+                        if (['memory_system','lorebook_management','character_management','chat_messages_editing', 'tool_calls_system'].includes(key)) {
+                            foundModules.push({ key, id: secId, label: secLabel });
+                        } else {
+                            foundMain.push({ key, id: secId, label: secLabel });
+                        }
+                    }
+                }
+
+                const sortFn = (a, b) => {
+                    let idxA = DISPLAY_ORDER.indexOf(a.key);
+                    let idxB = DISPLAY_ORDER.indexOf(b.key);
+                    if (idxA === -1) idxA = 999;
+                    if (idxB === -1) idxB = 999;
+                    return idxA - idxB;
+                };
+
+                foundMain.sort(sortFn);
+                foundModules.sort(sortFn);
+
+                foundMain.forEach(item => {
+                    navHtml += `<button class="scp-ctx-nav-btn scp-ctx-nav-sub" data-t="${item.id}">&nbsp;&nbsp;◦ ${escHtml(item.label)}</button>`;
+                });
+
+                let moduleNavs = '';
+                foundModules.forEach(item => {
+                    moduleNavs += `<button class="scp-ctx-nav-btn scp-ctx-nav-sub" data-t="${item.id}">&nbsp;&nbsp;◦ ${escHtml(item.label)}</button>`;
+                });
+
+                if (moduleNavs) {
+                     navHtml += `<details class="scp-ctx-nav-details" open><summary class="scp-ctx-nav-btn" style="color:var(--scp-text)">▼ Модули</summary>${moduleNavs}</details>`;
+                }
+            }
+
+            const highlighted = _highlightContextText(raw);
+            bodyHtml += `<div class="scp-ctx-block" id="${blockId}">`;
+            bodyHtml += `<div class="scp-ctx-block-header scp-ctx-role-${displayRole}">${escHtml(label)}</div>`;
+            bodyHtml += `<div class="scp-ctx-block-sep"></div>`;
+            bodyHtml += `<div class="scp-ctx-block-body"><pre class="scp-ctx-pre">${highlighted}</pre></div>`;
+            bodyHtml += `</div>`;
+        });
+
+        const styleHtml = `<style>
+        .scp-ctx-hl-tag-d0 { color: #eff6ff !important; }
+        .scp-ctx-hl-tag-d1 { color: #bfdbfe !important; }
+        .scp-ctx-hl-tag-d2 { color: #93c5fd !important; }
+        .scp-ctx-hl-tag-d3 { color: rgb(106, 165, 236) !important; }
+        .scp-ctx-hl-tag-d4 { color: rgb(100, 158, 253) !important; }
+        .scp-ctx-hl-tag-d5 { color: rgb(74, 120, 221) !important; }
+    </style>`;
+
+        return `<div class="scp-ctx-inspector">${styleHtml}<nav class="scp-ctx-nav">${navHtml}</nav><div class="scp-ctx-body" id="scp-ctx-body">${bodyHtml}</div></div>`;
+    }
+
+    let _lastInspectorMessages = [];
+
+    async function openInspector() {
+        const sess = getCurrentSession();
+        const { getEffectiveSettings } = await Promise.resolve().then(function () { return session; });
+        const settings = getEffectiveSettings();
+        const inputEl = document.getElementById('scp-input');
+        const pendingText = inputEl ? inputEl.value.trim() : '';
+        const processedAtts = await _processAttachmentsBeforeSend(state.pendingAttachments, true);
+        
+        const messages = await assembleMessages(sess, settings, pendingText, processedAtts);
+        _lastInspectorMessages = messages;
+
+        const fmtEl = document.getElementById('scp-ctx-formatted');
+        const jsonEl = document.getElementById('scp-ctx-json');
+        const modalEl = document.getElementById('scp-ctx-modal');
+        
+        const modal = modalEl.querySelector('.scp-modal');
+        if (modal) {
+            modal.style.height = '75vh';
+        }
+        
+        const modalBody = modalEl.querySelector('.scp-modal-body');
+        if (modalBody) {
+            modalBody.style.padding = '0';
+            modalBody.style.overflow = 'hidden';
+            modalBody.style.display = 'flex';
+            modalBody.style.flexDirection = 'column';
+            modalBody.style.height = '100%';
+        }
+
+        if (fmtEl) {
+            fmtEl.style.height = '100%';
+            fmtEl.style.flex = '1';
+            fmtEl.style.overflow = 'hidden';
+            fmtEl.style.padding = '0';
+            fmtEl.innerHTML = _buildContextInspectorHTML(messages);
+            
+            setupContextSearch();
+
+            fmtEl.querySelectorAll('.scp-ctx-nav-btn[data-t]').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    const t = document.getElementById(btn.dataset.t);
+                    const bodyContainer = document.getElementById('scp-ctx-body');
+                    if (t && bodyContainer) {
+                        const topPos = t.offsetTop;
+                        bodyContainer.scrollTo({ top: topPos, behavior: 'smooth' });
+                    }
+                });
+            });
+        }
+        if (jsonEl) jsonEl.textContent = JSON.stringify(messages, null, 2);
+        const lsEl = document.getElementById('scp-ctx-lastsent');
+        if (lsEl) {
+            const log = state.requestLog || [];
+            lsEl.textContent = log.length
+                ? log.slice().reverse().map(e =>
+                    `═══ ${new Date(e.ts).toLocaleTimeString()} — ${e.url} ═══\n${JSON.stringify(e.body, null, 2)}`
+                ).join('\n\n')
+                : 'Запросов ещё не было. Журнал хранит последние 5 тел запросов (секреты вымыты) и очищается при перезагрузке страницы.';
+        }
+        modalEl.style.display = 'flex';
+        Promise.resolve().then(function () { return uiWindow; }).then(m => m.bringWindowToFront());
+        
+        setTimeout(() => {
+            const isJsonActive = document.querySelector('.scp-modal-tab.active')?.dataset.tab === 'json';
+            const targetEl = isJsonActive ? jsonEl : document.getElementById('scp-ctx-body');
+            if (targetEl) {
+                const prevBehavior = targetEl.style.scrollBehavior;
+                targetEl.style.scrollBehavior = 'auto';
+                targetEl.scrollTop = targetEl.scrollHeight;
+                targetEl.style.scrollBehavior = prevBehavior;
+            }
+        }, 0);
+    }
+
+    // Facade over the ui-widgets submodule split (preset builders,
+    // sound/changelog/favorites panels, context inspector). Historical import
+    // sites (index.js, api.js, chat-shared lazy refs, ui-settings, prompt-builder,
+    // request-inspector) keep importing everything from here.
+
+    var uiWidgets = /*#__PURE__*/Object.freeze({
+        __proto__: null,
+        _SOUND_PRESETS: _SOUND_PRESETS,
+        _buildContextInspectorHTML: _buildContextInspectorHTML,
+        _highlightContextText: _highlightContextText,
+        get _lastInspectorMessages () { return _lastInspectorMessages; },
+        _synthSound: _synthSound,
+        buildChangelogHTML: buildChangelogHTML,
+        buildPromptPresetManager: buildPromptPresetManager,
+        buildQPSetManager: buildQPSetManager,
+        buildSoundSettingsUI: buildSoundSettingsUI,
+        checkChangelogAutoShow: checkChangelogAutoShow,
+        closeChangelog: closeChangelog,
+        closeFavoritesPanel: closeFavoritesPanel,
+        closePresetPanel: closePresetPanel,
+        openChangelog: openChangelog,
+        openFavoritesPanel: openFavoritesPanel,
+        openInspector: openInspector,
+        openPresetDropdown: openPresetDropdown,
+        playCompletionSound: playCompletionSound,
+        renderFavoritesPanel: renderFavoritesPanel,
+        renderQuickPromptsBar: renderQuickPromptsBar,
+        setupChangelogListeners: setupChangelogListeners,
+        setupContextSearch: setupContextSearch,
+        showQPIconPicker: showQPIconPicker
+    });
+
+    // ─── Journal of last outgoing requests (inspector) ───
+    // Secret-bearing keys are redacted by field name; long strings (base64
+    // attachments) collapse to a size. ST API keys live in headers — they never
+    // reach this journal; the regex is a safety net for custom endpoints.
+    const _SECRET_KEY_RE = /pass(word)?$|password|secret|(^|_)token$|api[_-]?key|authorization/i;
+
+    function redactRequestBody(v, depth = 0) {
+        if (v == null || depth > 8) return v;
+        if (typeof v === 'string') {
+            return v.length > 4000 ? `… (${Math.round(v.length / 1024)} KB)` : v;
+        }
+        if (Array.isArray(v)) return v.map(x => redactRequestBody(x, depth + 1));
+        if (typeof v === 'object') {
+            const out = {};
+            for (const [k, val] of Object.entries(v)) {
+                out[k] = _SECRET_KEY_RE.test(k) ? '***REDACTED***' : redactRequestBody(val, depth + 1);
+            }
+            return out;
+        }
+        return v;
+    }
+
+    function logOutgoingRequest(url, body) {
+        try {
+            const entry = { ts: Date.now(), url: String(url).split('?')[0].slice(0, 200), body: redactRequestBody(body) };
+            state.requestLog.push(entry);
+            if (state.requestLog.length > 5) state.requestLog.shift();
+            return entry;
+        } catch (_) { return null; }
+    }
+
+    // ─── SSE stream observer ───
+    // Raw-transport eye on generation streams. ST core's SSE generator parses events
+    // and never surfaces finish_reason/[DONE]/in-band errors to callers, and a clean
+    // upstream close is indistinguishable from a successful end — both look like
+    // "generation finished". The observer watches the raw byte stream and emits one
+    // GEN_HTTP_TAIL aggregate at stream end: the discriminator between "provider cut
+    // the stream" (seenDone=false) and a normal completion, plus in-band provider
+    // errors and per-request timing. Fail-open: any observer fault must never break
+    // the generation itself.
+    let _lastHttpObs = null;
+
+    function observeSseStream(source, { signal = null, run = null } = {}) {
+        const startedAt = Date.now();
+        const obs = {
+            run: run ?? null,
+            reqId: null,
+            chunks: 0,
+            bytes: 0,
+            ttfbMs: null,
+            durationMs: null,
+            seenDone: false,
+            finishReason: null,
+            sawErrorPayload: false,
+            endReason: null,
+        };
+        _lastHttpObs = obs;
+
+        const decoder = new TextDecoder('utf-8', { stream: true });
+        // Chunks are arbitrary byte splits: carry a small tail so a token split across
+        // chunk boundaries ("[DO" | "NE]") is still detected on the next pass.
+        let pending = '';
+        const scan = (value) => {
+            const text = pending + decoder.decode(value, { stream: true });
+            pending = text.slice(-24);
+            if (!obs.seenDone && /(^|\r?\n)data:\s*\[DONE\]/.test(text)) obs.seenDone = true;
+            if (obs.finishReason === null) {
+                const m = text.match(/"finish_reason"\s*:\s*"([^"]*)"/);
+                if (m) obs.finishReason = m[1];
+            }
+            if (!obs.sawErrorPayload && /"error"\s*:/.test(text)) obs.sawErrorPayload = true;
+        };
+
+        const emit = (endReason) => {
+            if (obs.endReason !== null) return;
+            obs.endReason = endReason;
+            obs.durationMs = Date.now() - startedAt;
+            try {
+                _dbgAdd('GEN_HTTP_TAIL', {
+                    run: obs.run,
+                    endReason: obs.endReason,
+                    seenDone: obs.seenDone,
+                    finishReason: obs.finishReason,
+                    sawErrorPayload: obs.sawErrorPayload,
+                    chunks: obs.chunks,
+                    bytes: obs.bytes,
+                    ttfbMs: obs.ttfbMs,
+                    durationMs: obs.durationMs,
+                    reqId: obs.reqId,
+                });
+            } catch (_) { /* never break the stream */ }
+        };
+
+        if (signal) {
+            if (signal.aborted) emit('aborted');
+            else signal.addEventListener('abort', () => emit('aborted'), { once: true });
+        }
+
+        const reader = source.getReader();
+        const stream = new ReadableStream({
+            async pull(controller) {
+                let res;
+                try {
+                    res = await reader.read();
+                } catch (e) {
+                    emit(signal?.aborted ? 'aborted' : 'error');
+                    controller.error(e);
+                    return;
+                }
+                const { done, value } = res;
+                if (done) { controller.close(); emit('closed'); return; }
+                try {
+                    obs.bytes += value?.byteLength || 0;
+                    if (obs.chunks === 0) obs.ttfbMs = Date.now() - startedAt;
+                    obs.chunks++;
+                    scan(value);
+                } catch (_) { /* fail-open: scan faults never break the stream */ }
+                controller.enqueue(value);
+            },
+            cancel() {
+                emit('canceled');
+                try { reader.cancel(); } catch (_) {}
+            },
+        });
+        return { stream, obs };
+    }
+
+    // Aggregate of the most recently initiated observed stream (live object —
+    // fields fill in as the stream progresses). null before the first SSE request.
+    function getLastHttpTail() {
+        return _lastHttpObs;
+    }
+
+    // Response-level enrichment + SSE wrap. Returns a wrapped Response for streaming
+    // generate endpoints, or undefined to use the original response untouched.
+    function _observeGenResponse(requestUrl, response, logEntry, signal) {
+        const contentType = response.headers?.get?.('content-type') || null;
+        const reqId = response.headers?.get?.('x-request-id')
+            || response.headers?.get?.('cf-ray')
+            || response.headers?.get?.('anthropic-request-id')
+            || null;
+        if (logEntry) {
+            logEntry.status = response.status;
+            logEntry.contentType = contentType;
+            logEntry.reqId = reqId ? String(reqId).slice(0, 48) : null;
+        }
+
+        if (!_GEN_STREAM_RE.test(requestUrl)) return undefined;
+        // Only live SSE streams are observed: non-streaming JSON replies end via
+        // request completion and carry no observable failure of their own.
+        if (!response.ok || !response.body || !contentType || !contentType.includes('text/event-stream')) return undefined;
+
+        const wrapped = observeSseStream(response.body, { signal, run: state.lastGenRunToken ?? null });
+        wrapped.obs.reqId = logEntry?.reqId ?? null;
+        return new Response(wrapped.stream, {
+            status: response.status,
+            statusText: response.statusText,
+            headers: response.headers,
+        });
+    }
+
+    // Generation backend endpoints. Request bodies here are rewritten on the fly
+    // (reasoning_effort normalization etc.); caption-image is logged but never rewritten.
+    const _GEN_BACKEND_RE = /\/api\/backends\/(chat-completions|text-completions)\/(generate|caption-image)(?:\?|$)/;
+    // SSE-generating endpoints only: stream observation must not touch caption-image.
+    const _GEN_STREAM_RE = /\/api\/backends\/(chat-completions|text-completions)\/generate(?:\?|$)/;
+
+    let _fetchPatchDepth = 0;
+    let _fetchPatchOrig = null;
+
+    function _patchFetchForGeneration() {
+        if (_fetchPatchDepth++ > 0) return; // outer call already patched
+        _fetchPatchOrig = window.fetch;
+        window.fetch = async function(...args) {
+            const requestUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url ? args[0].url : '');
+            const isGenBackend = _GEN_BACKEND_RE.test(requestUrl);
+            let logEntry = null;
+            if (isGenBackend && args[1] && typeof args[1].body === 'string') {
+                try {
+                    let reqBody = JSON.parse(args[1].body);
+                    logEntry = logOutgoingRequest(requestUrl, reqBody);
+                    let changed = false;
+
+                    if (reqBody.reasoning_effort === 'auto') { delete reqBody.reasoning_effort; changed = true; }
+                    else if (reqBody.reasoning_effort === 'min') { reqBody.reasoning_effort = 'low'; changed = true; }
+                    else if (reqBody.reasoning_effort === 'max') { reqBody.reasoning_effort = 'high'; changed = true; }
+
+                    if (reqBody.reasoning && typeof reqBody.reasoning === 'object') {
+                        if (reqBody.reasoning.effort === 'auto') { delete reqBody.reasoning.effort; changed = true; }
+                        else if (reqBody.reasoning.effort === 'min') { reqBody.reasoning.effort = 'low'; changed = true; }
+                        else if (reqBody.reasoning.effort === 'max') { reqBody.reasoning.effort = 'high'; changed = true; }
+                    }
+
+                    if (reqBody.custom_prompt_post_processing === '') { delete reqBody.custom_prompt_post_processing; changed = true; }
+                    if (reqBody.request_image_resolution === '') { delete reqBody.request_image_resolution; changed = true; }
+                    if (reqBody.request_image_aspect_ratio === '') { delete reqBody.request_image_aspect_ratio; changed = true; }
+
+                    if (reqBody.chat_completion_source === 'zai' || (typeof reqBody.model === 'string' && reqBody.model.toLowerCase().includes('glm'))) {
+                        if (reqBody.reasoning_effort !== undefined) { delete reqBody.reasoning_effort; changed = true; }
+                        if (reqBody.reasoning !== undefined) { delete reqBody.reasoning; changed = true; }
+                        if (Array.isArray(reqBody.messages)) {
+                            reqBody.messages.forEach(m => { if (m.name !== undefined) { delete m.name; changed = true; } });
+                        }
+                    }
+
+                    if (changed) args[1].body = JSON.stringify(reqBody);
+                } catch(_) {}
+            }
+            const response = await _fetchPatchOrig.apply(this, args);
+            if (isGenBackend) {
+                // Fail-open: observation faults must never break the generation.
+                try {
+                    const wrapped = _observeGenResponse(requestUrl, response, logEntry, args[1]?.signal ?? null);
+                    if (wrapped) return wrapped;
+                } catch (_) {}
+            }
+            return response;
+        };
+    }
+
+    function _unpatchFetchForGeneration() {
+        if (--_fetchPatchDepth > 0) return;
+        _fetchPatchDepth = 0;
+        if (_fetchPatchOrig) {
+            window.fetch = _fetchPatchOrig;
+            _fetchPatchOrig = null;
+        }
+    }
+
     function openSearch() {
         _dbgAdd('SEARCH_TOGGLE', { state: 'open' });
         state.searchOpen = true;
@@ -14335,14 +16379,14 @@ ${resultHtml}
 
         let cursorEl = null;
         const cleanupCursor = () => {
-            // Сброс pending RAF (см. api.js — тот же мотив).
+            // Reset pending RAF (see api.js — same rationale).
             _regenRafScheduled = false;
             _regenPendingArgs = null;
             if (streamRenderer) { streamRenderer.destroy(); streamRenderer = null; }
             if (cursorEl?.parentNode) cursorEl.remove();
             cursorEl = null;
         };
-        // RAF throttle стриминга (см. runGenerate в api.js — тот же приём).
+        // RAF throttle for streaming (see runGenerate in api.js — same technique).
         let _regenRafScheduled = false;
         let _regenPendingArgs = null;
         let streamRenderer = null;
@@ -14363,7 +16407,7 @@ ${resultHtml}
                 let procText = /```memory-update/i.test(text) ? stripMemoryBlock(text) : text;
                 let tcIndex = 0;
 
-                // Контент первым: toolCalls соответствуют фенсам контента (см. _renderMsgBodyContent).
+                // Content first: toolCalls map to content fences (see _renderMsgBodyContent).
                 if (/```tool_call/i.test(procText)) {
                     const resC = extractToolCallPlaceholders(procText, tcIndex);
                     procText = resC.text;
@@ -14410,10 +16454,10 @@ ${resultHtml}
             const tempSession = { ...session, messages: session.messages.filter(m => m.id !== msgId) };
             if (!apiMod) throw new Error("API module not loaded");
             
-            // Регенерация с tools-мини-циклом (макс. 2 раунда): полностью без тула
-            // регенерация не могла отвечать на tool-зависимые запросы (preset editing
-            // и т.п.) — модель видела инструкции без списка инструментов и заикалась.
-            // GEN_START держит путь в дебаг-логе наравне с runGenerate/runContinue.
+            // Regen with a tools mini-loop (max 2 rounds): without tools at all the
+            // regeneration could not answer tool-dependent requests (preset editing
+            // etc.) — the model saw instructions without a tool list and stuttered.
+            // GEN_START keeps the path in the debug log on par with runGenerate/runContinue.
             const toolsForRegen = settings.toolsEnabled !== false;
             const builtMessages = await apiMod.assembleMessages(tempSession, settings, null, null, { noTools: !toolsForRegen });
             // Same text-only flattening as runGenerate: array content (attachments)
@@ -14421,7 +16465,9 @@ ${resultHtml}
             const fullPromptText = builtMessages.map(m => typeof m.content === 'string' ? m.content
                 : (Array.isArray(m.content) ? m.content.filter(p => p.type === 'text').map(p => p.text).join('\n') : '')).join('\n');
             const tokensIn = await apiMod.estimateTokens(fullPromptText);
+            const genStartTs = Date.now();
             _dbgAdd('GEN_START', {
+                run: run.token,
                 src: settings.connectionSource,
                 profile: settings.connectionProfileId || null,
                 maxTokens: settings.maxTokens,
@@ -14435,6 +16481,12 @@ ${resultHtml}
             cleanupCursor();
 
             if (result === null) {
+                _dbgAdd('GEN_INTERRUPTED', {
+                    run: run.token,
+                    path: 'swipe-regen',
+                    stopped: state.generationStopped,
+                    durationMs: Date.now() - genStartTs,
+                });
                 msgData.swipes.pop();
                 msgData.swipeIndex = msgData.swipes.length - 1;
                 msgData.content = msgData.swipes[msgData.swipeIndex]?.content || '';
@@ -14463,7 +16515,7 @@ ${resultHtml}
                             entry.result = { error: userMessage };
                             entry.status = 'error';
                         }
-                        _dbgAdd('TOOL_EXECUTED', { toolName: entry.name, status: entry.status, ms: 0 });
+                        _dbgAdd('TOOL_EXECUTED', { run: run.token, toolName: entry.name, status: entry.status, ms: 0 });
                     }
                     regenToolCalls.push(...entries);
                     const toolResultsText = entries.map(e => `<tool_result name="${e.name}" status="${e.status}">\n${typeof e.result === 'string' ? e.result : JSON.stringify(e.result, null, 2)}\n</tool_result>`).join('\n');
@@ -14497,9 +16549,26 @@ ${resultHtml}
             recordStat(SM.regen);
             updateMsgCount(session);
             if (uiWdgMod) uiWdgMod.playCompletionSound();
+            // Terminal-event parity with runGenerate: the swipe path used to end
+            // silently on success, interruption and error alike.
+            _dbgAdd('GEN_DONE', {
+                run: run.token,
+                path: 'swipe-regen',
+                chars: fullText?.length || 0,
+                hasReasoning: !!fullReasoning,
+                tokensOut,
+                durationMs: Date.now() - genStartTs,
+                finishReason: getLastHttpTail()?.finishReason ?? null,
+            });
 
         } catch(err) {
             cleanupCursor();
+            _dbgAdd('GEN_ERROR', {
+                run: run.token,
+                path: 'swipe-regen',
+                msg: err?.message || String(err),
+                stack: err?.stack,
+            });
             msgData.swipes.pop();
             msgData.swipeIndex = msgData.swipes.length - 1;
             msgData.content = msgData.swipes[msgData.swipeIndex]?.content || '';
@@ -14549,7 +16618,7 @@ ${resultHtml}
         if (!c) return;
         state.userScrolledUp = false;
         
-        // Делаем несколько попыток скролла, если окно еще не отрендерилось (например, при загрузке страницы)
+        // Retry scrolling a few times when the window is not rendered yet (e.g. page load)
         const tryScroll = (attempts = 0) => {
             if (c.offsetHeight > 0) {
                 c.scrollTop = c.scrollHeight;
@@ -14562,7 +16631,7 @@ ${resultHtml}
 
     function saveScrollPosition() {
         const c = document.getElementById('scp-messages');
-        // Сохраняем позицию ТОЛЬКО если окно сейчас открыто и отрендерено
+        // Save the position ONLY if the window is currently open and rendered
         if (c && c.offsetHeight > 0) {
             state.savedScrollTop = c.scrollTop;
         }
@@ -14612,13 +16681,13 @@ ${resultHtml}
     }
 
     /**
-     * Копирование блоков кода одним делегированным обработчиком.
+     * Code-block copying via a single delegated handler.
      *
-     * Делегирование обязательно: кнопки создаются строкой в renderMarkdown и
-     * пересоздаются на каждом `innerHTML =` (стриминг, свайпы, правка сообщения),
-     * поэтому прямой addEventListener на кнопку терялся бы вместе с узлом.
-     * Текст берём из textContent <code> — сущности уже распарсены браузером,
-     * а подсветка поиска оборачивает совпадения в <mark>, не меняя textContent.
+     * Delegation is mandatory: the buttons are built as strings in renderMarkdown and
+     * recreated on every `innerHTML =` (streaming, swipes, message editing), so a
+     * direct addEventListener on the button would die with the node.
+     * Text comes from <code> textContent — entities are already parsed by the browser,
+     * and search highlight wraps matches in <mark> without changing textContent.
      */
     function setupCodeBlockActions() {
         const c = document.getElementById('scp-messages');
@@ -14640,8 +16709,8 @@ ${resultHtml}
             const prev = label.textContent;
             label.textContent = 'Скопировано';
             btn.classList.add('copied');
-            // К следующему чанку стрима узла может уже не быть в DOM — таймер при этом
-            // отрабатывает вхолостую, поэтому просто проверяем isConnected.
+            // By the next stream chunk the node may already be gone from the DOM — the
+            // timer would fire for nothing, so just check isConnected.
             setTimeout(() => {
                 if (!btn.isConnected) return;
                 label.textContent = prev;
@@ -14741,7 +16810,7 @@ ${resultHtml}
         ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
         autoResize(ta); ta.addEventListener('input', () => autoResize(ta));
 
-        // Правка reasoning у ответов reasoning-моделей — отдельным полем под ответом.
+        // Editing reasoning of reasoning-model replies — a separate field under the reply.
         let reasonTa = null;
         if (msg.role !== 'user' && msg.reasoning) {
             const rl = document.createElement('div');
@@ -14783,10 +16852,10 @@ ${resultHtml}
             const nc = document.createElement('div');
             nc.className = 'scp-msg-content';
 
-            // Однопроходное обнаружение proposal-блоков. Важное отличие от createMsgEl:
-            // здесь каждая ветка всё равно делает `.remove()` устаревшей карточки, если
-            // блок отсутствует, поэтому мы обязательно вызываем парсер по флагу
-            // (результат может быть null/[]), а не skip целиком — это сохраняет cleanup.
+            // Single-pass proposal-block discovery. Key difference from createMsgEl:
+            // every branch here still `.remove()`s the stale card when its block is
+            // absent, so the parser must be called per flag (the result may be null/[])
+            // rather than skipped entirely — that keeps the cleanup intact.
             const flags = discoverProposalBlocks(textToRender);
             const lbChanges = flags.lb ? parseLBChangesFromText(textToRender) : null;
             const charChanges = flags.char ? parseCharChangesFromText(textToRender) : null;
@@ -14962,8 +17031,8 @@ ${resultHtml}
         if (!session.messages.length) renderSession(session);
     }
 
-    // Окно ленивого рендера: длинные сессии рендерятся последними N сообщениями,
-    // старые подгружаются кнопкой. На payload это не влияет — только DOM.
+    // Lazy-render window: long sessions render the last N messages, older ones load
+    // via a button. This does not affect the payload — DOM only.
 
     // ─── Text Render and Markdown ────────────────────────────────────────────────
 
@@ -17143,1845 +19212,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
         return r;
     }
 
-    // Widgets: quick-prompts bar, icon picker and the shared preset dropdown /
-    // preset-manager builders. Split out of ui-widgets.js (now a re-export
-    // facade); sounds/changelog/favorites and the context inspector live in
-    // sibling submodules.
-    // ─── Quick Prompts ───────────────────────────────────────────────────────────
-
-    function renderQuickPromptsBar() {
-        const bar = document.getElementById('scp-qp-bar');
-        const toggleBtn = document.getElementById('scp-qp-toggle-btn');
-        if (!bar) return;
-        const s = getSettings();
-        const prompts = s.quickPrompts || [];
-        const visible = s.quickPromptsVisible && prompts.length > 0;
-
-        bar.innerHTML = '';
-        for (const qp of prompts) {
-            const btn = document.createElement('button');
-            btn.className = 'scp-qp-chip';
-            const truncTitle = qp.text.length > 100 ? qp.text.slice(0, 100) + '…' : qp.text;
-            btn.title = truncTitle;
-            btn.innerHTML = `<span class="scp-qp-icon">${escHtml(qp.icon || '⚡')}</span><span class="scp-qp-label">${escHtml(qp.label || '')}</span>`;
-            btn.addEventListener('click', () => {
-                const input = document.getElementById('scp-input');
-                if (!input) return;
-                input.value = qp.text;
-                autoResize(input);
-                input.focus();
-                recordStat(SM.qp);
-            });
-            bar.appendChild(btn);
-        }
-
-        if (visible) {
-            bar.classList.add('scp-qp-bar--open');
-        } else {
-            bar.classList.remove('scp-qp-bar--open');
-        }
-        if (toggleBtn) toggleBtn.classList.toggle('active', s.quickPromptsVisible);
-    }
-
-    let _qpIconPickerEl = null;
-
-    function showQPIconPicker(anchorEl, currentIcon, onSelect) {
-        if (_qpIconPickerEl && _qpIconPickerEl.__anchor === anchorEl) { 
-            _qpIconPickerEl.remove(); 
-            _qpIconPickerEl = null; 
-            return; 
-        }
-        if (_qpIconPickerEl) { _qpIconPickerEl.remove(); _qpIconPickerEl = null; }
-        
-        const pop = document.createElement('div');
-        pop.className = 'scp-qp-icon-picker';
-        pop.__anchor = anchorEl;
-
-        for (const emoji of QP_ICON_POOL) {
-            const btn = document.createElement('button');
-            btn.className = `scp-qp-icon-option${emoji === currentIcon ? ' active' : ''}`;
-            btn.textContent = emoji;
-            btn.addEventListener('click', () => { onSelect(emoji); pop.remove(); _qpIconPickerEl = null; });
-            pop.appendChild(btn);
-        }
-        document.body.appendChild(pop);
-        _qpIconPickerEl = pop;
-        const rect = anchorEl.getBoundingClientRect();
-        pop.style.cssText = `position:fixed;z-index:2147483060;top:${rect.bottom + 4}px;left:${rect.left}px`;
-        requestAnimationFrame(() => {
-            const pr = pop.getBoundingClientRect();
-            if (pr.right > window.innerWidth - 8) pop.style.left = `${window.innerWidth - pr.width - 8}px`;
-            if (pr.bottom > window.innerHeight - 8) pop.style.top = `${rect.top - pr.height - 6}px`;
-        });
-        const onOut = e => {
-            if (!pop.contains(e.target) && e.target !== anchorEl) {
-                pop.remove(); _qpIconPickerEl = null;
-                document.removeEventListener('mousedown', onOut, true);
-            }
-        };
-        setTimeout(() => document.addEventListener('mousedown', onOut, true), 0);
-    }
-
-    // ─── Preset Dropdown ───────────────────────────────────────────
-
-    let _activePresetPanel = null;
-
-    function openPresetDropdown(triggerEl, groups, onSelect, opts = {}) {
-        const { placeholder = 'Поиск…', width = 320, emptyText = 'Здесь пусто' } = opts;
-
-        if (_activePresetPanel) {
-            _activePresetPanel.remove();
-            _activePresetPanel = null;
-            triggerEl.classList.remove('open');
-            return;
-        }
-
-        triggerEl.classList.add('open');
-
-        const panel = document.createElement('div');
-        panel.className = 'scp-pdd-panel';
-        panel.style.width = `${width}px`;
-        _activePresetPanel = panel;
-
-        const allItems = groups.flatMap(g => g.items);
-
-        if (allItems.length > 6) {
-            const sw = document.createElement('div');
-            sw.className = 'scp-pdd-search-wrap';
-            const si = document.createElement('input');
-            si.type = 'text'; si.placeholder = placeholder;
-            si.className = 'scp-pdd-search';
-            si.addEventListener('input', () => renderContent(si.value.trim().toLowerCase()));
-            sw.appendChild(si);
-            panel.appendChild(sw);
-            setTimeout(() => si.focus(), 60);
-        }
-
-        const listEl = document.createElement('div');
-        listEl.className = 'scp-pdd-list';
-        panel.appendChild(listEl);
-
-        const renderContent = (q = '') => {
-            listEl.innerHTML = '';
-            let totalShown = 0;
-            groups.forEach(group => {
-                const filtered = q
-                    ? group.items.filter(it => it.name.toLowerCase().includes(q) || (it.preview || '').toLowerCase().includes(q))
-                    : group.items;
-                if (!filtered.length) return;
-                totalShown += filtered.length;
-                if (group.label) {
-                    const hdr = document.createElement('div');
-                    hdr.className = 'scp-pdd-group-label';
-                    hdr.textContent = group.label;
-                    listEl.appendChild(hdr);
-                }
-                filtered.forEach(item => {
-                    const row = document.createElement('div');
-                    row.className = 'scp-pdd-item';
-                    const top = document.createElement('div');
-                    top.className = 'scp-pdd-item-top';
-                    const name = document.createElement('span');
-                    name.className = 'scp-pdd-item-name';
-                    name.textContent = item.name;
-                    top.appendChild(name);
-                    if (item.badge) {
-                        const b = document.createElement('span');
-                        b.className = `scp-pdd-badge scp-pdd-badge--${item.badge}`;
-                        b.textContent = item.badge;
-                        top.appendChild(b);
-                    }
-                    row.appendChild(top);
-                    if (item.preview) {
-                        const prev = document.createElement('div');
-                        prev.className = 'scp-pdd-item-preview';
-                        prev.textContent = item.preview;
-                        row.appendChild(prev);
-                    }
-                    row.addEventListener('click', () => {
-                        onSelect(item.value, item.name, item);
-                        closePresetPanel();
-                    });
-                    listEl.appendChild(row);
-                });
-            });
-            if (!totalShown) {
-                const empty = document.createElement('div');
-                empty.className = 'scp-pdd-empty';
-                empty.textContent = q ? 'Нет результатов' : emptyText;
-                listEl.appendChild(empty);
-            }
-        };
-
-        renderContent();
-        document.body.appendChild(panel);
-
-        const rect = triggerEl.getBoundingClientRect();
-        panel.style.cssText += `;position:fixed;z-index:2147483060;top:${rect.bottom + 5}px;left:${rect.left}px;max-width:calc(100vw - 16px)`;
-        requestAnimationFrame(() => {
-            const pr = panel.getBoundingClientRect();
-            if (pr.right > window.innerWidth - 8) panel.style.left = `${window.innerWidth - pr.width - 8}px`;
-            if (pr.bottom > window.innerHeight - 8) panel.style.top = `${rect.top - pr.height - 5}px`;
-        });
-
-        setTimeout(() => {
-            const onOut = e => {
-                if (!panel.contains(e.target) && e.target !== triggerEl) {
-                    closePresetPanel();
-                    document.removeEventListener('mousedown', onOut, true);
-                }
-            };
-            document.addEventListener('mousedown', onOut, true);
-        }, 0);
-    }
-
-    function closePresetPanel() {
-        if (_activePresetPanel) { _activePresetPanel.remove(); _activePresetPanel = null; }
-        document.querySelectorAll('.scp-pdd-trigger.open, .scp-preset-mgr-trigger.open')
-            .forEach(el => el.classList.remove('open'));
-    }
-
-    function buildPromptPresetManager(containerEl, getTextFn, setTextFn, dictKey = 'promptPresets') {
-        if (!containerEl) return;
-        containerEl.innerHTML = '';
-        const s = getSettings();
-        if (!s[dictKey]) s[dictKey] = {};
-
-        let _activeName = '';
-        let _activeSource = '';
-
-        const bar = document.createElement('div');
-        bar.className = 'scp-preset-mgr-bar';
-
-        const trigger = document.createElement('button');
-        trigger.type = 'button';
-        trigger.className = 'scp-preset-mgr-trigger';
-        trigger.innerHTML = `<span class="scp-pmt-label">Выберите пресет…</span><svg class="scp-pmt-chevron" xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>`;
-
-        const labelEl = trigger.querySelector('.scp-pmt-label');
-
-        const setActive = (name, source) => {
-            _activeName = name;
-            _activeSource = source;
-            labelEl.textContent = name || 'Выберите пресет…';
-            trigger.classList.toggle('scp-pmt--has-value', !!name);
-            updateBtnStates();
-        };
-
-        const buildGroups = () => {
-            const groups = [];
-            const profileItems = Object.keys(s.profiles || {})
-                .filter(n => s.profiles[n].systemPrompt)
-                .map(n => ({
-                    name: n,
-                    value: s.profiles[n].systemPrompt,
-                    preview: (s.profiles[n].systemPrompt || '').replace(/\s+/g, ' ').slice(0, 80),
-                    badge: 'profile',
-                    _source: 'profile',
-                }));
-            if (profileItems.length) groups.push({ label: 'Из профилей', items: profileItems });
-
-            const customItems = Object.keys(s[dictKey])
-                .map(n => ({
-                    name: n,
-                    value: s[dictKey][n],
-                    preview: (s[dictKey][n] || '').replace(/\s+/g, ' ').slice(0, 80),
-                    badge: 'custom',
-                    _source: 'custom',
-                }));
-            if (customItems.length) groups.push({ label: 'Пользовательские пресеты', items: customItems });
-            return groups;
-        };
-
-        trigger.addEventListener('click', () => {
-            const groups = buildGroups();
-            openPresetDropdown(trigger, groups, (value, name, item) => {
-                setTextFn(value);
-                setActive(name, item._source || 'custom');
-            }, { placeholder: 'Поиск пресетов…', width: 360, emptyText: 'Пресеты ещё не сохранены' });
-        });
-
-        const mkBtn = (icon, title, cls, cb) => {
-            const b = document.createElement('button');
-            b.type = 'button';
-            b.className = `scp-preset-mgr-btn${cls ? ' ' + cls : ''}`;
-            b.title = title;
-            b.innerHTML = `<i class="fa-solid fa-${icon}"></i>`;
-            b.addEventListener('click', cb);
-            return b;
-        };
-
-        const saveBtn = mkBtn('floppy-disk', 'Сохранить пресет', '', async () => {
-            if (_activeName && _activeSource === 'custom') {
-                s[dictKey][_activeName] = getTextFn();
-                saveSettings$1();
-                toastr.success(`Пресет «${escHtml(_activeName)}» сохранён`, EXT_DISPLAY);
-            } else {
-                const name = await showCustomDialog({ type: 'prompt', title: 'Сохранить пресет промпта', message: 'Имя пресета:', placeholder: 'Мой пресет' });
-                if (!name?.trim()) return;
-                s[dictKey][name.trim()] = getTextFn();
-                saveSettings$1();
-                setActive(name.trim(), 'custom');
-                toastr.success(`Пресет «${escHtml(name.trim())}» сохранён`, EXT_DISPLAY);
-            }
-        });
-
-        const renameBtn = mkBtn('pen', 'Переименовать выбранный пользовательский пресет', '', async () => {
-            if (!_activeName || _activeSource !== 'custom') { toastr.info('Сначала выберите пользовательский пресет.', EXT_DISPLAY); return; }
-            const newName = await showCustomDialog({ type: 'prompt', title: 'Переименовать пресет', message: 'Новое имя:', defaultValue: _activeName });
-            if (!newName?.trim() || newName.trim() === _activeName) return;
-            s[dictKey][newName.trim()] = s[dictKey][_activeName];
-            delete s[dictKey][_activeName];
-            saveSettings$1();
-            setActive(newName.trim(), 'custom');
-        });
-
-        const deleteBtn = mkBtn('trash', 'Удалить выбранный пользовательский пресет', 'danger', async () => {
-            if (!_activeName || _activeSource !== 'custom') { toastr.info('Удалять можно только пользовательские пресеты.', EXT_DISPLAY); return; }
-            const ok = await showCustomDialog({ type: 'confirm', title: 'Удалить пресет', message: `Удалить «${_activeName}»?` });
-            if (!ok) return;
-            delete s[dictKey][_activeName];
-            saveSettings$1();
-            setActive('', '');
-        });
-
-        const updateBtnStates = () => {
-            const isCustom = !!_activeName && _activeSource === 'custom';
-            renameBtn.disabled = !isCustom;
-            deleteBtn.disabled = !isCustom;
-            renameBtn.style.opacity = isCustom ? '1' : '0.35';
-            deleteBtn.style.opacity = isCustom ? '1' : '0.35';
-        };
-        updateBtnStates();
-
-        bar.appendChild(trigger);
-        bar.appendChild(saveBtn);
-        bar.appendChild(renameBtn);
-        bar.appendChild(deleteBtn);
-        containerEl.appendChild(bar);
-    }
-
-    function buildQPSetManager(containerEl, onSetLoaded) {
-        if (!containerEl) return;
-        containerEl.innerHTML = '';
-        const s = getSettings();
-        if (!s.quickPromptSets) s.quickPromptSets = {};
-
-        let _activeName = s.activeQuickPromptSet || '';
-
-        const bar = document.createElement('div');
-        bar.className = 'scp-preset-mgr-bar';
-
-        const trigger = document.createElement('button');
-        trigger.type = 'button';
-        trigger.className = 'scp-preset-mgr-trigger';
-        const getLabel = name => {
-            if (!name) return 'Выберите набор…';
-            const count = (s.quickPromptSets[name] || []).length;
-            return `${name}  (${count})`;
-        };
-        trigger.innerHTML = `<span class="scp-pmt-label">${escHtml(getLabel(_activeName))}</span><svg class="scp-pmt-chevron" xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>`;
-
-        const labelEl = trigger.querySelector('.scp-pmt-label');
-
-        const setActive = name => {
-            _activeName = name;
-            labelEl.textContent = getLabel(name);
-            trigger.classList.toggle('scp-pmt--has-value', !!name);
-            updateBtnStates();
-        };
-
-        const buildGroups = () => {
-            const items = Object.keys(s.quickPromptSets).map(name => ({
-                name,
-                value: name,
-                preview: `${(s.quickPromptSets[name] || []).length} prompts: ` +
-                    (s.quickPromptSets[name] || []).map(q => `${q.icon || '⚡'} ${q.label}`).join(', ').slice(0, 80),
-                badge: name === s.activeQuickPromptSet ? 'active' : null,
-            }));
-            return [{ label: items.length ? 'Сохранённые наборы' : null, items }];
-        };
-
-        trigger.addEventListener('click', () => {
-            openPresetDropdown(trigger, buildGroups(), (value) => {
-                if (!s.quickPromptSets[value]) return;
-                s.quickPrompts = JSON.parse(JSON.stringify(s.quickPromptSets[value]));
-                s.activeQuickPromptSet = value;
-                saveSettings$1();
-                setActive(value);
-                renderQuickPromptsBar();
-                if (onSetLoaded) onSetLoaded();
-                toastr.success(`Набор «${escHtml(value)}» загружен`, EXT_DISPLAY);
-            }, { placeholder: 'Поиск наборов…', width: 340, emptyText: 'Наборы ещё не сохранены. Сохраните один ниже.' });
-        });
-
-        const mkBtn = (icon, title, cls, cb) => {
-            const b = document.createElement('button');
-            b.type = 'button';
-            b.className = `scp-preset-mgr-btn${cls ? ' ' + cls : ''}`;
-            b.title = title;
-            b.innerHTML = `<i class="fa-solid fa-${icon}"></i>`;
-            b.addEventListener('click', cb);
-            return b;
-        };
-
-        const saveBtn = mkBtn('floppy-disk', 'Сохранить текущие промпты в активный набор (или новый)', '', async () => {
-            let name = _activeName;
-            if (!name) {
-                name = await showCustomDialog({ type: 'prompt', title: 'Сохранить набор промптов', message: 'Имя набора:', placeholder: 'Мой набор' });
-                if (!name?.trim()) return;
-                name = name.trim();
-            }
-            s.quickPromptSets[name] = JSON.parse(JSON.stringify(s.quickPrompts));
-            s.activeQuickPromptSet = name;
-            saveSettings$1();
-            setActive(name);
-            toastr.success(`Набор «${escHtml(name)}» сохранён`, EXT_DISPLAY);
-        });
-
-        const saveAsBtn = mkBtn('plus', 'Сохранить текущие промпты как новый набор', '', async () => {
-            const name = await showCustomDialog({ type: 'prompt', title: 'Новый набор промптов', message: 'Имя набора:', placeholder: 'Мой новый набор' });
-            if (!name?.trim()) return;
-            const n = name.trim();
-            s.quickPromptSets[n] = JSON.parse(JSON.stringify(s.quickPrompts));
-            s.activeQuickPromptSet = n;
-            saveSettings$1();
-            setActive(n);
-            toastr.success(`Набор «${escHtml(n)}» создан`, EXT_DISPLAY);
-        });
-
-        const renameBtn = mkBtn('pen', 'Переименовать выбранный набор', '', async () => {
-            if (!_activeName) { toastr.info('Сначала выберите набор.', EXT_DISPLAY); return; }
-            const newName = await showCustomDialog({ type: 'prompt', title: 'Переименовать набор', message: 'Новое имя:', defaultValue: _activeName });
-            if (!newName?.trim() || newName.trim() === _activeName) return;
-            const n = newName.trim();
-            s.quickPromptSets[n] = s.quickPromptSets[_activeName];
-            delete s.quickPromptSets[_activeName];
-            if (s.activeQuickPromptSet === _activeName) s.activeQuickPromptSet = n;
-            saveSettings$1();
-            setActive(n);
-        });
-
-        const deleteBtn = mkBtn('trash', 'Удалить выбранный набор', 'danger', async () => {
-            if (!_activeName) { toastr.info('Сначала выберите набор.', EXT_DISPLAY); return; }
-            const ok = await showCustomDialog({ type: 'confirm', title: 'Удалить набор', message: `Удалить набор «${_activeName}»?` });
-            if (!ok) return;
-            delete s.quickPromptSets[_activeName];
-            if (s.activeQuickPromptSet === _activeName) s.activeQuickPromptSet = '';
-            saveSettings$1();
-            setActive('');
-        });
-
-        const updateBtnStates = () => {
-            const has = !!_activeName;
-            renameBtn.disabled = !has; renameBtn.style.opacity = has ? '1' : '0.35';
-            deleteBtn.disabled = !has; deleteBtn.style.opacity = has ? '1' : '0.35';
-        };
-        updateBtnStates();
-
-        bar.appendChild(trigger);
-        bar.appendChild(saveBtn);
-        bar.appendChild(saveAsBtn);
-        bar.appendChild(renameBtn);
-        bar.appendChild(deleteBtn);
-        containerEl.appendChild(bar);
-    }
-
-    // Widgets: completion sounds (synth + settings UI), the changelog modal and
-    // the favorites panel. Split out of ui-widgets.js (now a re-export facade);
-    // preset builders and the context inspector live in sibling submodules.
-    // ─── Sounds ─────────────────────────────────────────────────────────────
-
-    const _SOUND_PRESETS = {
-        none:    { label: 'Без звука' },
-        chime:   { label: 'Куранты' },
-        bell:    { label: 'Колокол' },
-        soft:    { label: 'Мягкий сигнал' },
-        digital: { label: 'Цифровой бип' },
-        pop:     { label: 'Поп' },
-    };
-
-    function _synthSound(type, volume = 80) {
-        try {
-            const ctx = new (window.AudioContext || window.webkitAudioContext)();
-            const masterGain = ctx.createGain();
-            masterGain.gain.value = Math.max(0, Math.min(1, volume / 100));
-            masterGain.connect(ctx.destination);
-            const now = ctx.currentTime;
-
-            if (type === 'chime') {
-                [523.25, 659.25, 783.99].forEach((freq, i) => {
-                    const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = freq;
-                    const og = ctx.createGain();
-                    o.connect(og); og.connect(masterGain);
-                    og.gain.setValueAtTime(0, now + i * 0.12);
-                    og.gain.linearRampToValueAtTime(0.18, now + i * 0.12 + 0.02);
-                    og.gain.exponentialRampToValueAtTime(0.001, now + i * 0.12 + 0.5);
-                    o.start(now + i * 0.12); o.stop(now + i * 0.12 + 0.5);
-                });
-            } else if (type === 'bell') {
-                const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = 880;
-                const og = ctx.createGain();
-                o.connect(og); og.connect(masterGain);
-                og.gain.setValueAtTime(0.25, now);
-                og.gain.exponentialRampToValueAtTime(0.001, now + 1.2);
-                o.start(now); o.stop(now + 1.2);
-            } else if (type === 'soft') {
-                const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = 660;
-                const og = ctx.createGain();
-                o.connect(og); og.connect(masterGain);
-                og.gain.setValueAtTime(0, now);
-                og.gain.linearRampToValueAtTime(0.15, now + 0.05);
-                og.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
-                o.start(now); o.stop(now + 0.4);
-            } else if (type === 'digital') {
-                [440, 880].forEach((freq, i) => {
-                    const o = ctx.createOscillator(); o.type = 'square'; o.frequency.value = freq;
-                    const og = ctx.createGain();
-                    o.connect(og); og.connect(masterGain);
-                    og.gain.setValueAtTime(0.08, now + i * 0.07);
-                    og.gain.exponentialRampToValueAtTime(0.001, now + i * 0.07 + 0.12);
-                    o.start(now + i * 0.07); o.stop(now + i * 0.07 + 0.12);
-                });
-            } else if (type === 'pop') {
-                const o = ctx.createOscillator(); o.type = 'sine';
-                o.frequency.setValueAtTime(600, now);
-                o.frequency.exponentialRampToValueAtTime(200, now + 0.1);
-                const og = ctx.createGain();
-                o.connect(og); og.connect(masterGain);
-                og.gain.setValueAtTime(0.22, now);
-                og.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
-                o.start(now); o.stop(now + 0.15);
-            }
-            setTimeout(() => ctx.close(), 2000);
-        } catch (_) {}
-    }
-
-    function playCompletionSound(force = false) {
-        const s = getSettings();
-        const soundType = s.completionSound || 'none';
-        const vol = s.completionSoundVolume ?? 80;
-        if (soundType === 'none') return;
-        if (!force && s.completionSoundOnlyWhenUnfocused && document.hasFocus()) return;
-
-        if (soundType.startsWith('custom_') && s.customSounds && s.customSounds[soundType]) {
-            try {
-                const audio = new Audio(s.customSounds[soundType].data);
-                audio.volume = vol / 100;
-                audio.play().catch(() => {});
-            } catch (_) {}
-            return;
-        }
-
-        if (soundType === 'custom' && s.completionSoundData) {
-            try {
-                const audio = new Audio(s.completionSoundData);
-                audio.volume = vol / 100;
-                audio.play().catch(() => {});
-            } catch (_) {}
-            return;
-        }
-        
-        if (_SOUND_PRESETS[soundType] && soundType !== 'none') {
-            _synthSound(soundType, vol);
-        }
-    }
-
-    // ─── Changelog ───────────────────────────────────────────────────────────────
-
-    function buildChangelogHTML() {
-        const current = CHANGELOG[0];
-        const past = CHANGELOG.slice(1);
-
-        const notesHTML = current.notes
-            .map(n => `<li>${n}</li>`)
-            .join('');
-
-        let historyHTML = '';
-        if (past.length) {
-            historyHTML = `<div class="scp-cl-history">` +
-                past.map(entry => {
-                    const li = (entry.notes || []).map(n => `<li>${n}</li>`).join('');
-                    return `<details class="scp-cl-entry">
-                    <summary class="scp-cl-entry-summary">
-                        <span class="scp-cl-entry-ver">v${escHtml(entry.version)}</span>
-                        <span style="flex:1;opacity:.5">${escHtml(entry.date || '')}</span>
-                    </summary>
-                    <div class="scp-cl-entry-body"><ul>${li}</ul></div>
-                </details>`;
-                }).join('') +
-                `</div>`;
-        }
-
-        return `<div class="scp-cl-current">
-        <div class="scp-cl-version-badge">✦ Version ${escHtml(current.version)} ${current.date ? '· ' + escHtml(current.date) : ''}</div>
-        <div class="scp-cl-notes"><ul>${notesHTML}</ul></div>
-    </div>${historyHTML}`;
-    }
-
-    function openChangelog() {
-        const modal = document.getElementById('scp-changelog-modal');
-        if (!modal) return;
-        const body = document.getElementById('scp-changelog-body');
-        if (body) body.innerHTML = buildChangelogHTML();
-        modal.style.display = 'flex';
-        Promise.resolve().then(function () { return uiWindow; }).then(m => m.bringWindowToFront());
-    }
-
-    function closeChangelog() {
-        const modal = document.getElementById('scp-changelog-modal');
-        if (modal) modal.style.display = 'none';
-    }
-
-    function checkChangelogAutoShow() {
-        const s = getSettings();
-        const current = CHANGELOG[0];
-        const currentVersion = current?.version || '';
-        if (s.changelogAutoShow && current?.announce !== false && s.lastSeenVersion !== currentVersion) {
-            s.lastSeenVersion = currentVersion;
-            saveSettings$1();
-            setTimeout(openChangelog, 800);
-        } else if (s.lastSeenVersion !== currentVersion) {
-            s.lastSeenVersion = currentVersion;
-            saveSettings$1();
-        }
-    }
-
-    function setupChangelogListeners() {
-        const modal = document.getElementById('scp-changelog-modal');
-        if (!modal) return;
-        document.getElementById('scp-changelog-close')?.addEventListener('click', closeChangelog);
-        let _mdTarget = null;
-        modal.addEventListener('mousedown', e => { _mdTarget = e.target; });
-        modal.addEventListener('click', e => { if (e.target === modal && _mdTarget === modal) closeChangelog(); });
-    }
-
-    function renderFavoritesPanel() {
-        const listEl = document.getElementById('scp-fav-list');
-        const emptyEl = document.getElementById('scp-fav-empty');
-        if (!listEl) return;
-
-        const starredIds = getStarredMessages();
-        const session = getCurrentSession();
-        const starred = session.messages.filter(m => starredIds.includes(m.id));
-
-        listEl.querySelectorAll('.scp-fav-item').forEach(el => el.remove());
-
-        if (!starred.length) {
-            if (emptyEl) emptyEl.style.display = '';
-            return;
-        }
-        if (emptyEl) emptyEl.style.display = 'none';
-
-        const frag = document.createDocumentFragment();
-        starred.forEach(msg => {
-            const item = document.createElement('div');
-            item.className = 'scp-fav-item';
-            item.dataset.msgId = msg.id;
-
-            const raw = msg.content.replace(/```[\s\S]*?```/g, '[code]').replace(/<[^>]+>/g, '').trim();
-            const preview = raw.length > 140 ? raw.slice(0, 140) + '…' : raw;
-            const roleLabel = msg.role === 'user' ? 'Пользователь' : 'Copilot';
-            const time = new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
-            item.innerHTML = `
-            <span class="scp-fav-item-icon">${I.starFill}</span>
-            <div class="scp-fav-item-body">
-                <div class="scp-fav-item-meta">
-                    <span class="scp-fav-item-role">${escHtml(roleLabel)}</span>
-                    <span>${escHtml(time)}</span>
-                </div>
-                <div class="scp-fav-item-text">${escHtml(preview)}</div>
-            </div>
-            <button class="scp-fav-item-remove" title="Убрать из избранного">✕</button>`;
-
-            item.addEventListener('click', e => {
-                if (e.target.classList.contains('scp-fav-item-remove')) return;
-                closeFavoritesPanel();
-                const msgEl = document.querySelector(`.scp-msg[data-id="${msg.id}"]`);
-                if (!msgEl) return;
-                msgEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                requestAnimationFrame(() => {
-                    msgEl.classList.remove('scp-msg-flash');
-                    void msgEl.offsetWidth;
-                    msgEl.classList.add('scp-msg-flash');
-                    msgEl.addEventListener('animationend', () => msgEl.classList.remove('scp-msg-flash'), { once: true });
-                });
-            });
-
-            item.querySelector('.scp-fav-item-remove').addEventListener('click', e => {
-                e.stopPropagation();
-                toggleStarMessage(msg.id);
-                const msgEl = document.querySelector(`.scp-msg[data-id="${msg.id}"]`);
-                if (msgEl) {
-                    msgEl.classList.remove('scp-msg-starred');
-                    const btn = msgEl.querySelector('.scp-msg-btn-star');
-                    if (btn) { btn.classList.remove('starred'); btn.title = 'В избранное'; }
-                }
-                renderFavoritesPanel();
-            });
-
-            frag.appendChild(item);
-        });
-        listEl.appendChild(frag);
-    }
-
-    function openFavoritesPanel() {
-        const panel = document.getElementById('scp-fav-panel');
-        const btn = document.getElementById('scp-fav-btn');
-        if (!panel) return;
-        renderFavoritesPanel();
-        panel.style.display = 'flex';
-        btn?.classList.add('active');
-    }
-
-    function closeFavoritesPanel() {
-        const panel = document.getElementById('scp-fav-panel');
-        const btn = document.getElementById('scp-fav-btn');
-        if (panel) panel.style.display = 'none';
-        btn?.classList.remove('active');
-    }
-
-    function buildSoundSettingsUI(container) {
-        if (!container) return;
-        container.innerHTML = '';
-        const s = getSettings();
-        if (!s.customSounds) s.customSounds = {};
-
-        if (s.completionSoundData && !s.customSounds['custom_legacy']) {
-            s.customSounds['custom_legacy'] = {
-                name: s.completionSoundFileName || 'Унаследованный пользовательский звук',
-                data: s.completionSoundData
-            };
-            if (s.completionSound === 'custom') {
-                s.completionSound = 'custom_legacy';
-            }
-            delete s.completionSoundData;
-            delete s.completionSoundFileName;
-            saveSettings$1();
-        }
-
-        const isSP = container.id === 'scp-sp-sound-settings';
-
-        const typeRow = document.createElement('div');
-        typeRow.className = isSP ? 'scp-sp-field' : '';
-        if (!isSP) typeRow.style.marginTop = '10px';
-        
-        const typeLbl = document.createElement(isSP ? 'label' : 'b');
-        typeLbl.className = isSP ? 'scp-sp-label' : '';
-        if (!isSP) typeLbl.style.fontSize = '12px';
-        typeLbl.textContent = 'Звук завершения';
-        
-        const typeWrap = document.createElement('div');
-        typeWrap.style.cssText = 'display:flex;gap:6px;align-items:center';
-        if (!isSP) typeWrap.style.marginTop = '6px';
-        
-        const typeSel = document.createElement('select');
-        typeSel.className = isSP ? 'scp-sp-select text_pole' : 'text_pole';
-        typeSel.style.flex = '1';
-        
-        const renderDropdown = () => {
-            typeSel.innerHTML = '';
-            
-            const groupPreset = document.createElement('optgroup');
-            groupPreset.label = 'Пресеты';
-            for (const [key, preset] of Object.entries(_SOUND_PRESETS)) {
-                const opt = document.createElement('option');
-                opt.value = key; opt.textContent = preset.label;
-                groupPreset.appendChild(opt);
-            }
-            typeSel.appendChild(groupPreset);
-            
-            if (Object.keys(s.customSounds).length > 0) {
-                const groupCustom = document.createElement('optgroup');
-                groupCustom.label = 'Пользовательские звуки';
-                for (const [key, snd] of Object.entries(s.customSounds)) {
-                    const opt = document.createElement('option');
-                    opt.value = key; opt.textContent = snd.name;
-                    groupCustom.appendChild(opt);
-                }
-                typeSel.appendChild(groupCustom);
-            }
-            
-            typeSel.value = s.completionSound || 'none';
-            if (!typeSel.value) {
-                typeSel.value = 'none';
-                s.completionSound = 'none';
-                saveSettings$1();
-            }
-        };
-        renderDropdown();
-
-        const testBtn = document.createElement('button');
-        testBtn.className = isSP ? 'scp-action-btn' : 'menu_button interactable';
-        testBtn.innerHTML = `<i class="fa-solid fa-play"></i><span>Тест</span>`;
-        if (!isSP) testBtn.style.flex = '0 0 auto';
-        testBtn.addEventListener('click', () => playCompletionSound(true));
-        
-        typeWrap.appendChild(typeSel);
-        typeWrap.appendChild(testBtn);
-        typeRow.appendChild(typeLbl);
-        typeRow.appendChild(typeWrap);
-        container.appendChild(typeRow);
-
-        const customActionsWrap = document.createElement('div');
-        customActionsWrap.style.cssText = isSP ? 'display:flex;gap:6px;margin-top:6px' : 'display:flex;gap:6px;margin-top:6px;align-items:center';
-        
-        const uploadBtn = document.createElement('button');
-        uploadBtn.className = isSP ? 'scp-action-btn' : 'menu_button interactable';
-        uploadBtn.innerHTML = `<i class="fa-solid fa-upload"></i><span>Загрузить свой</span>`;
-        if (!isSP) uploadBtn.style.flex = '1';
-
-        uploadBtn.addEventListener('click', () => {
-            const inp = document.createElement('input');
-            inp.type = 'file'; inp.accept = 'audio/*';
-            inp.onchange = async () => {
-                const file = inp.files?.[0]; if (!file) return;
-                if (file.size > 5 * 1024 * 1024) { toastr.warning('Аудиофайл слишком большой (>5 МБ).', EXT_DISPLAY); return; }
-                
-                const { _fileToDataUrl } = await Promise.resolve().then(function () { return utilDom; });
-                const dataUrl = await _fileToDataUrl(file).catch(() => null);
-                if (!dataUrl) { toastr.error('Не удалось загрузить аудио', EXT_DISPLAY); return; }
-                
-                const s2 = getSettings();
-                const id = 'snd_' + Date.now();
-                s2.customSounds[id] = { name: file.name, data: dataUrl };
-                s2.completionSound = id;
-                saveSettings$1();
-                
-                const allContainers = [document.getElementById('scp-sound-settings'), document.getElementById('scp-sp-sound-settings')].filter(Boolean);
-                allContainers.forEach(c => buildSoundSettingsUI(c));
-            };
-            inp.click();
-        });
-
-        const deleteBtn = document.createElement('button');
-        deleteBtn.className = isSP ? 'scp-action-btn scp-sp-danger-btn' : 'menu_button interactable';
-        deleteBtn.innerHTML = `<i class="fa-solid fa-trash"></i><span>Удалить</span>`;
-        if (!isSP) deleteBtn.style.flex = '1';
-
-        deleteBtn.addEventListener('click', async () => {
-            const val = typeSel.value;
-            if (val.startsWith('custom_')) {
-                const ok = await showCustomDialog({ type: 'confirm', title: 'Удалить звук', message: 'Удалить этот пользовательский звук?' });
-                if (!ok) return;
-                const s2 = getSettings();
-                delete s2.customSounds[val];
-                s2.completionSound = 'none';
-                saveSettings$1();
-                renderDropdown();
-                updateCustomActions();
-                
-                const otherContainers = [document.getElementById('scp-sound-settings'), document.getElementById('scp-sp-sound-settings')].filter(c => c && c !== container);
-                otherContainers.forEach(c => buildSoundSettingsUI(c));
-            }
-        });
-        
-        customActionsWrap.appendChild(uploadBtn);
-        customActionsWrap.appendChild(deleteBtn);
-        container.appendChild(customActionsWrap);
-
-        const updateCustomActions = () => {
-            deleteBtn.style.display = typeSel.value.startsWith('custom_') ? '' : 'none';
-        };
-        updateCustomActions();
-
-        typeSel.addEventListener('change', () => {
-            getSettings().completionSound = typeSel.value;
-            saveSettings$1();
-            updateCustomActions();
-            const otherContainers = [document.getElementById('scp-sound-settings'), document.getElementById('scp-sp-sound-settings')].filter(c => c && c !== container);
-            otherContainers.forEach(c => buildSoundSettingsUI(c));
-        });
-
-        const volRow = document.createElement('div');
-        volRow.className = isSP ? 'scp-sp-field' : '';
-        volRow.style.marginTop = isSP ? '6px' : '10px';
-
-        const volLbl = document.createElement(isSP ? 'label' : 'b');
-        volLbl.className = isSP ? 'scp-sp-label' : '';
-        if (!isSP) volLbl.style.fontSize = '12px';
-        volLbl.textContent = 'Громкость';
-
-        const volWrap = document.createElement('div');
-        volWrap.className = isSP ? 'scp-sp-row' : '';
-        if (!isSP) {
-            volWrap.style.display = 'flex';
-            volWrap.style.alignItems = 'center';
-            volWrap.style.gap = '10px';
-            volWrap.style.marginTop = '6px';
-        }
-
-        const volSlider = document.createElement('input');
-        volSlider.type = 'range'; 
-        volSlider.className = isSP ? 'scp-slider scp-sp-vol-slider' : 'neo-range-slider scp-sp-vol-slider';
-        volSlider.style.flex = '1'; volSlider.min = '0'; volSlider.max = '100';
-        volSlider.value = s.completionSoundVolume ?? 80;
-
-        const volVal = document.createElement('span');
-        volVal.className = 'scp-sp-vol-val';
-        volVal.style.cssText = isSP 
-            ? 'min-width:32px;text-align:right;font-size:11px;color:var(--scp-accent)' 
-            : 'min-width:34px;text-align:right;font-size:12px;color:var(--SmartThemeQuoteColor,#a99bfb)';
-        volVal.textContent = `${volSlider.value}%`;
-        
-        volSlider.addEventListener('input', () => { volVal.textContent = `${volSlider.value}%`; });
-        volSlider.addEventListener('change', () => { 
-            getSettings().completionSoundVolume = parseInt(volSlider.value); 
-            saveSettings$1(); 
-            const otherContainers2 = [document.getElementById('scp-sound-settings'), document.getElementById('scp-sp-sound-settings')].filter(c => c && c !== container);
-            otherContainers2.forEach(c => buildSoundSettingsUI(c));
-        });
-        
-        volWrap.appendChild(volSlider); volWrap.appendChild(volVal);
-        volRow.appendChild(volLbl); volRow.appendChild(volWrap);
-        container.appendChild(volRow);
-    }
-
-    function _getSummaryceptionSummary() {
-        try {
-            const ctx = SillyTavern.getContext();
-            if (ctx.extensionSettings?.summaryception?.enabled === false) return null;
-            const store = ctx.chatMetadata?.summaryception;
-            if (!store || !Array.isArray(store.layers)) return null;
-            const snippets = [];
-            for (let i = store.layers.length - 1; i >= 1; i--) {
-                const layer = store.layers[i];
-                if (layer && layer.length) snippets.push(...layer.map(sn => sn.text).filter(Boolean));
-            }
-            if (store.layers[0] && store.layers[0].length) {
-                snippets.push(...store.layers[0].map(sn => sn.text).filter(Boolean));
-            }
-            if (!snippets.length) return null;
-            const summaryText = snippets.join(' ');
-            const template = ctx.extensionSettings?.summaryception?.injectionTemplate || '<summary>\n{{summary}}\n</summary>';
-            // Function replacer: '$' sequences in summary text ($&, $', $`) must not
-            // be interpreted as replacement patterns.
-            return template.replace('{{summary}}', () => summaryText).trim();
-        } catch(_) {}
-        return null;
-    }
-
-    let _regexModule = false; // false = not tried yet; null = previous attempt failed
-
-    async function loadRegexModule() {
-        // null retries on every call: a failed import() resolves from the module
-        // map cache, so this stays cheap, and it recovers when the regex extension
-        // appears mid-session after a load-order race.
-        if (_regexModule) return _regexModule;
-        try {
-            _regexModule = await import('/scripts/extensions/regex/engine.js');
-        } catch (e) {
-            _regexModule = null;
-        }
-        return _regexModule;
-    }
-
-    async function applyRegexIfEnabled(text, isUser, depth) {
-        if (!getEffectiveSettings().applyRegexToContext) return text;
-        try {
-            const mod = await loadRegexModule();
-            if (!mod?.getRegexedString) return text;
-            const placement = isUser
-                ? (mod.regex_placement?.USER_INPUT ?? 1)
-                : (mod.regex_placement?.AI_OUTPUT ?? 2);
-            const params = { isPrompt: true };
-            if (typeof depth === 'number') params.depth = depth;
-            const result = mod.getRegexedString(text, placement, params);
-            const resolved = (result instanceof Promise) ? await result : result;
-            return (typeof resolved === 'string') ? resolved : text;
-        } catch (e) {
-            return text;
-        }
-    }
-
-    async function buildSystemContent(settings, genOpts = {}) {
-        // noTools-запросы (финальный ответ после исчерпания tool-бюджета) собираются
-        // всегда заново: их промпт отличается от кэшированного отсутствием tools-блока.
-        if (genOpts.noTools) {
-            return _buildSystemContentInner(settings, genOpts);
-        }
-        // Лёгкая синхронная подпись необходимых входов: быстрый FNV-1a над JSON(settings)
-        // + чар/группа/имена + активный список WI-книг. Страхует от редких кейсов, когда
-        // инвалидация не успела вызваться явным образом (см. invalidateSystemPromptCache).
-        const curSig = _computeSystemPromptSignature(settings);
-
-        const decision = decideSystemPromptCache(state, curSig);
-        if (decision.useCache) {
-            // Кэш хранит сам Promise<string>, возвращаем его без await — calling code
-            // (assembleMessages)继续保持 `await buildSystemContent(...)` семантику.
-            return state.systemPromptCache;
-        }
-
-        // miss — пересобираем, закэшируем Promise, чтобы конкурентные вызовы разделили работу.
-        // Note: deliberately assign cache BEFORE awaiting inside promise — иначе второй
-        // конкурентный вызов собрал бы свой Promise, и параллелизм терялся бы.
-        const promise = (async () => {
-            return _buildSystemContentInner(settings);
-        })();
-
-        state.systemPromptCache = promise;
-        state.systemPromptSig = curSig;
-        state.systemPromptDirty = false;
-
-        // При отказе пересборки — не держать посетителей на закэшированном rejected Promise:
-        // чистим кэш, чтобы следующий вызов попробовал снова (а не возвращал ту же ошибку).
-        promise.catch(() => {
-            // Только если это по-прежнему «наш» promise — иначе мы могли быть уже инвалидированы.
-            if (state.systemPromptCache === promise) {
-                invalidateSystemPromptCache('build-failure');
-            }
-        });
-
-        return promise;
-    }
-
-    async function _buildSystemContentInner(settings, genOpts = {}) {
-        let sysPromptRaw = (typeof settings.systemPrompt === 'string' && settings.systemPrompt.trim()) ? settings.systemPrompt : DEFAULT_SYSTEM_PROMPT;
-        const parts = [_ensureWrapped(sysPromptRaw, 'system_prompt')];
-        const charInfo = getCharInfo();
-        const ctx = SillyTavern.getContext();
-
-        if (settings.includeSystemPrompt) {
-            // В st-context.js полей systemPrompt/system_prompt нет — мейн-промпт живёт
-            // в настройках chat completion (oai_settings.system_prompt). Старые ключи
-            // оставлены как fallback для гипотетических форков.
-            const sp = ctx.chatCompletionSettings?.system_prompt
-                || ctx.systemPrompt || ctx.system_prompt || '';
-            if (sp) parts.push(`\n\n<st_system_prompt>\n${sp}\n</st_system_prompt>`);
-        }
-
-        if (ctx.groupId && ctx.groups) {
-            const group = ctx.groups.find(g => g.id === ctx.groupId);
-            if (group && Array.isArray(group.members)) {
-                const memberNames = group.members.map(m => {
-                    const c = ctx.characters.find(char => char.avatar === m);
-                    return c ? c.name : m;
-                }).filter(Boolean);
-                if (memberNames.length > 0) {
-                    parts.push(`\n<chat_group_members>\nThats chat with multiple characters. Current group members: ${memberNames.join(', ')}\n</chat_group_members>`);
-                }
-            }
-        }
-
-        const memoryBlock = buildMemoryContextBlock(settings);
-        if (memoryBlock) parts.push(memoryBlock);
-
-        const lbBlock = await buildLorebookContextBlock(settings);
-        if (lbBlock) parts.push(lbBlock);
-
-        {
-        const editXml = buildCharacterContextBlock(settings);
-        if (ctx.groupId) {
-            if (editXml) parts.push('\n\n' + editXml);
-        } else {
-            let inner = `Name: ${charInfo ? charInfo.name : (ctx.name2 || 'Character')}\n`;
-            if (editXml) inner += '\n' + editXml;
-            parts.push(`\n\n<character_information>\n${inner}\n</character_information>`);
-        }
-    }
-
-        {
-            const userName = ctx.name1 || 'User';
-            let inner = `Name: ${userName}`;
-
-            if (settings.includeUserPersonality) {
-                let hasEvolutia = false;
-                if (settings.useAspectEvolutia) {
-                    const aeUserFields = _getAspectEvolutiaPersonaFields();
-                    if (aeUserFields && aeUserFields.length) {
-                        const aeContent = aeUserFields.map(f => `<evolutia_user_field name="${escHtml(f.name)}">\n${f.content}\n</evolutia_user_field>`).join('\n\n');
-                        inner += `\n${aeContent}`;
-                        hasEvolutia = true;
-                    }
-                }
-                if (!hasEvolutia) {
-                    const personaContent = getUserPersona();
-                    if (personaContent) inner += `\n${personaContent}`;
-                }
-            }
-            parts.push(`\n\n<{{user}}_persona>\n${inner}\n</{{user}}_persona>`);
-        }
-
-        const aiInstructions = buildLBAIInstructions(settings).trim();
-        const charEditDirective = buildCharEditAIInstructions(settings).trim();
-        const chatEditDirective = buildChatEditAIInstructions(settings).trim();
-        const presetEditDirective = buildPresetEditAIInstructions(settings).trim();
-        const memoryAIInstr = buildMemoryAIInstructions(settings).trim();
-        const toolsBlock = genOpts.noTools ? '' : buildToolCallsSystemBlock().trim();
-
-        const modules = [memoryAIInstr, aiInstructions, charEditDirective, chatEditDirective, presetEditDirective, toolsBlock].filter(Boolean);
-        if (modules.length > 0) {
-            const reminder = `\n\n[SYSTEM REMINDER: If you intend to modify anything you MUST write the appropriate structured markdown block containing your instructions. The system strictly relies on these blocks to parse and apply your changes automatically. Simply describing your changes in plain text without outputting the corresponding markdown block will result in failure to apply them.]`;
-            parts.push(`\n\n<modules>\n${modules.join('\n\n')}${reminder}\n</modules>`);
-        }
-
-        return parts.join('\n');
-    }
-
-    /**
-     * Лёгкая синхронная подпись входов, влияющих на системный промпт.
-     * Используется как страховка: сравнивается с прошлой подписью до возврата кэша
-     * (см. decideSystemPromptCache). Чистая функция, экспортирована для тестов.
-     */
-    function _computeSystemPromptSignature(settings) {
-        try {
-            const ctx = (typeof SillyTavern !== 'undefined' && SillyTavern.getContext) ? SillyTavern.getContext() : {};
-            let activeWi = '';
-            try {
-                if (typeof window !== 'undefined' && Array.isArray(window.selected_world_info)) {
-                    activeWi = window.selected_world_info.join(',');
-                }
-            } catch (_) {}
-            const charId = (ctx && ctx.characterId != null) ? String(ctx.characterId) : '';
-            const groupId = (ctx && ctx.groupId != null) ? String(ctx.groupId) : '';
-            const name1 = (ctx && ctx.name1 != null) ? String(ctx.name1) : '';
-            const name2 = (ctx && ctx.name2 != null) ? String(ctx.name2) : '';
-            // settings.stats mutate on every generation (recordStat) and never enter
-            // the prompt: hashing them busts the cache each turn and masks real input
-            // changes. Everything else in settings keeps its dirty-flag net.
-            let settingsJson = '';
-            if (settings && typeof settings === 'object') {
-                const { stats, ...rest } = settings;
-                settingsJson = JSON.stringify(rest);
-            }
-            // Live inputs read at build time with no invalidation hook of their own.
-            const sysPrompt = (settings?.includeSystemPrompt && ctx.chatCompletionSettings?.system_prompt) || '';
-            const persona = getUserPersona() || '';
-            let groupMembers = '';
-            if (groupId && Array.isArray(ctx.groups)) {
-                const g = ctx.groups.find(gr => gr.id === ctx.groupId);
-                if (g && Array.isArray(g.members)) groupMembers = g.members.join(',');
-            }
-            // roleplay_context / lorebook keyword scan read the live chat slice.
-            let sliceSig = '';
-            try {
-                const depth = Math.max(0, parseInt(settings?.contextDepth) || 0);
-                sliceSig = getMainChatSlice(depth).map(m => m.content).join('\u0000');
-            } catch (_) {}
-            return fnv1a32(`${charId}|${groupId}|${name1}|${name2}|${activeWi}|${sysPrompt}|${persona}|${groupMembers}|${sliceSig}|${settingsJson}`);
-        } catch (_) {
-            return '';
-        }
-    }
-
-    function _buildAiContextForHistoryMsg(msg) {
-        try {
-            const swipe = msg.swipes?.[msg.swipeIndex || 0];
-            const lines = swipe?.historyLines || msg.appliedLines || [];
-            const charName = swipe?._charName || msg._charName || null;
-
-            const entries = lines.map(line => {
-                const plain = line.replace(/\*\*/g, '').replace(/`/g, '');
-                const statusMatch = plain.match(/^[✓✕·]\s+(ACCEPTED|REJECTED|DISMISSED[^:]*)/);
-                const status = statusMatch ? statusMatch[1] : 'UNKNOWN';
-                const restMatch = plain.match(/(?:ACCEPTED|REJECTED|DISMISSED[^:]*): (.+)/);
-                const detail = restMatch ? restMatch[1].trim() : plain;
-                return { status, detail };
-            });
-
-            const ctg = msg.isCharEditHistory ? 'character_card_changes' : (msg.isChatEditHistory ? 'chat_messages_edits' : 'lorebook_changes');
-            const obj = { type: 'system_notification', category: ctg, entries };
-            if (charName) obj.character = charName;
-
-            return `${JSON.stringify(obj)}\n\n[System Note: \`${ctg}\` block deleted to save tokens. DO NOT regenerate it. Proceed with user's next request.]`;
-        } catch (_) {
-            return msg.content || '';
-        }
-    }
-
-    function getMainChatSlice(depth) {
-        const ctx = SillyTavern.getContext();
-        if (!ctx.chat) return [];
-        
-        const _incHidden = getEffectiveSettings().includeHiddenMessages;
-        const extractData = (m, i) => ({
-            role: m.is_user ? 'user' : 'assistant',
-            name: m.is_user ? (ctx.name1 || 'User') : (m.name || getCharInfo()?.name || 'Character'),
-            content: typeof m.mes === 'string' ? m.mes : '',
-            chatIndex: i,
-            is_hidden: isMsgHidden(m, _incHidden)
-        });
-
-        try {
-            const sess = getCurrentSession();
-            const picked = sess.pickedChatIndices;
-            if (picked && picked.length > 0) {
-                return picked
-                    .filter(i => i >= 0 && i < ctx.chat.length)
-                    .map(i => extractData(ctx.chat[i], i));
-            }
-        } catch(_) {}
-        
-        if (depth === 0) return [];
-        const total = ctx.chat.length;
-        return ctx.chat.slice(-depth).map((m, i) => extractData(m, total - depth + i));
-    }
-
-    async function assembleMessages(session, settings, pendingUserText, pendingAtts = null, genOpts = {}) {
-        const messages = [{ role: 'system', content: await buildSystemContent(settings, genOpts) }];
-        const depth = Math.max(0, parseInt(settings.contextDepth) || 0);
-        const hasPicked = !!(session.pickedChatIndices && session.pickedChatIndices.length > 0);
-
-        // Сжатая память (Summaryception) инжектится независимо от глубины чата:
-        // при depth=0 (агентный режим) резюме — единственная RP-память в промпте.
-        let summaryText = '';
-        if (settings.includeSummaryception !== false) {
-            const scSummary = _getSummaryceptionSummary();
-            if (scSummary) summaryText = `\n<summary_context>\n${scSummary}\n</summary_context>\n\n`;
-        }
-
-        const slice = (depth > 0 || hasPicked) ? getMainChatSlice(depth) : [];
-        if (slice.length) {
-            const chatTotal = SillyTavern.getContext().chat?.length ?? 0;
-            const processedSlice = await Promise.all(slice.map(async m => ({
-                ...m, content: await applyRegexIfEnabled(m.content, m.role === 'user', chatTotal - m.chatIndex - 1),
-            })));
-            const ctx = SillyTavern.getContext();
-            const visibleSlice = processedSlice.filter(m => !m.is_hidden);
-
-            if (settings.includeAlternateSwipes && visibleSlice.length > 0) {
-                let lastAstMsg = null;
-                for (let i = visibleSlice.length - 1; i >= 0; i--) {
-                    if (visibleSlice[i].role === 'assistant') {
-                        lastAstMsg = visibleSlice[i];
-                        break;
-                    }
-                }
-                if (lastAstMsg) {
-                    const stChatMsg = ctx.chat[lastAstMsg.chatIndex];
-                    if (stChatMsg && Array.isArray(stChatMsg.swipes) && stChatMsg.swipes.length > 1) {
-                        let swipesXml = '<alternate_swipes>\n';
-                        const activeSwipeId = stChatMsg.swipe_id ?? 0;
-                        stChatMsg.swipes.forEach((sw, idx) => {
-                            if (idx === activeSwipeId) return;
-                            const text = typeof sw === 'string' ? sw : (sw.mes || '');
-                            if (text) swipesXml += `<swipe index="${idx}">\n${text}\n</swipe>\n`;
-                        });
-                        swipesXml += '</alternate_swipes>\n';
-                        lastAstMsg.content = swipesXml + lastAstMsg.content;
-                    }
-                }
-            }
-
-            const block = visibleSlice.map(m => {
-                return `<msg index="${m.chatIndex}" role="${m.role === 'user' ? 'user' : 'assistant'}">\n${m.content}\n</msg>`;
-            }).join('\n\n');
-
-            const ctxAttr = hasPicked ? `picked_messages="${visibleSlice.length}"` : `last_messages="${visibleSlice.length}"`;
-            messages.push({
-                role: 'user',
-                content: `<roleplay_context ${ctxAttr}>\n${summaryText}${block}\n\n</roleplay_context>`,
-            });
-            messages.push({ role: 'assistant', content: 'Understood. I have reviewed the current roleplay context. How can I help?' });
-        } else if (summaryText) {
-            // depth=0 без слайса: резюме остаётся в промпте даже в агентном режиме
-            messages.push({ role: 'user', content: `<roleplay_context>\n${summaryText}\n\n</roleplay_context>` });
-            messages.push({ role: 'assistant', content: 'Understood. I have reviewed the current roleplay context. How can I help?' });
-        }
-        const limit = Math.max(1, parseInt(settings.localHistoryLimit) || 50);
-        for (const m of session.messages.slice(-limit)) {
-            let content = m.content;
-            
-            const currentSwipe = m.swipes?.[m.swipeIndex || 0];
-            const hasAttachedHistory = currentSwipe?.historyLines?.length > 0;
-
-            if (m.isLBHistory || m.isCharEditHistory || m.isChatEditHistory) {
-                content = _buildAiContextForHistoryMsg(m);
-                messages.push({ role: 'user', content: _mergeContent(content, m.attachments) });
-            } else {
-                const finalContent = _mergeContent(content, m.attachments);
-                let apiRole = m.role;
-                if (apiRole === 'system') apiRole = 'user';
-
-                const outMsg = { role: apiRole, content: finalContent };
-                // Нативные tool-раунды: assistant.tool_calls и role:'tool' идут в API как есть
-                if (m.tool_calls) outMsg.tool_calls = m.tool_calls;
-                if (m.tool_call_id) outMsg.tool_call_id = m.tool_call_id;
-                messages.push(outMsg);
-
-                if (hasAttachedHistory) {
-                    let cat = 'system_action_results';
-                    const firstLine = currentSwipe.historyLines[0] || '';
-                    if (firstLine.includes('Character') || firstLine.includes('Tags') || firstLine.includes('Description') || firstLine.includes('Personality')) cat = 'character_card_changes';
-                    else if (firstLine.includes('message')) cat = 'chat_messages_edits';
-                    else cat = 'lorebook_changes';
-
-                    const dummy = { appliedLines: currentSwipe.historyLines, isCharEditHistory: cat === 'character_card_changes', isChatEditHistory: cat === 'chat_messages_edits' };
-                    const historyContext = _buildAiContextForHistoryMsg(dummy);
-                    
-                    messages.push({ role: 'user', content: historyContext });
-                }
-            }
-        }
-        if (pendingUserText !== null && pendingUserText !== undefined) {
-            const finalContent = _mergeContent(pendingUserText, pendingAtts);
-            if (finalContent || (Array.isArray(finalContent) && finalContent.length)) {
-                messages.push({ role: 'user', content: finalContent });
-            }
-        }
-
-        for (let m of messages) {
-            if (typeof m.content === 'string') {
-                m.content = await expandOutletsAsync(m.content);
-            } else if (Array.isArray(m.content)) {
-                for (let part of m.content) {
-                    if (part.type === 'text') {
-                        part.text = await expandOutletsAsync(part.text);
-                    }
-                }
-            }
-        }
-
-        return messages;
-    }
-
-    function formatPayloadAsText(messages) {
-        return messages.map(m => {
-            const label = m.role === 'system' ? '■ SYSTEM' : m.role === 'user' ? '▶ USER' : '◀ ASSISTANT';
-            let c = m.content;
-            if (Array.isArray(c)) {
-                c = c.map(part => {
-                    if (part.type === 'text') return part.text;
-                    if (part.type === 'image_url') return `[Image Base64 Attached]`;
-                    return `[Unknown Block]`;
-                }).join('\n');
-            }
-            return `${label}\n${'─'.repeat(50)}\n${c}`;
-        }).join('\n\n');
-    }
-
-    async function estimateTokens(text) {
-        if (!text) return 0;
-        let str = text;
-        if (Array.isArray(text)) {
-            str = text.map(t => t.type === 'text' ? t.text : '').join('\n');
-        }
-
-        // Используем компактный хэш-ключ вместо полной строки-промпта
-        // (для типового промпта в 20k символов это экономит ~5MB+ памяти на 500 кэш-записей).
-        const key = cacheKey(str);
-
-        if (state.tokenCountCache.has(key)) return state.tokenCountCache.get(key);
-        if (state.tokenCountPromises.has(key)) return state.tokenCountPromises.get(key);
-
-        const promise = (async () => {
-            const ctx = SillyTavern.getContext();
-
-            try {
-                if (typeof ctx.getTokenCountAsync === 'function') return await ctx.getTokenCountAsync(str);
-                if (typeof window.getTokenCountAsync === 'function') return await window.getTokenCountAsync(str);
-            } catch (_) {}
-
-            await new Promise(resolve => setTimeout(resolve, 0));
-
-            try {
-                if (typeof ctx.getTokenCount === 'function') return ctx.getTokenCount(str);
-                if (typeof window.getTokenCount === 'function') return window.getTokenCount(str);
-            } catch (_) {}
-
-            try {
-                const res = await fetch('/api/tokencount', {
-                    method: 'POST',
-                    headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ text: str })
-                });
-                if (res.ok) {
-                    const data = await res.json();
-                    if (typeof data.length === 'number') return data.length;
-                    if (typeof data.count === 'number') return data.count;
-                    if (typeof data === 'number') return data;
-                }
-            } catch (_) {}
-
-            return Math.ceil(str.length / 3.5);
-        })();
-
-        state.tokenCountPromises.set(key, promise);
-        try {
-            const count = await promise;
-            if (state.tokenCountCache.size > 500) {
-                const keysToDel = Array.from(state.tokenCountCache.keys()).slice(0, 100);
-                keysToDel.forEach(k => state.tokenCountCache.delete(k));
-            }
-            state.tokenCountCache.set(key, count);
-            return count;
-        } finally {
-            state.tokenCountPromises.delete(key);
-        }
-    }
-
-    // Патчим только собственные генерационные эндпоинты ST: любой другой код
-    // (основной чат, другие расширения), чей запрос попадёт в окно патча, не должен
-
-    // Widgets: the context inspector modal (highlighted prompt preview, block
-    // search, JSON/raw views). Split out of ui-widgets.js (now a re-export
-    // facade); the exported mutable _lastInspectorMessages binding lives here.
-    // ─── Context Inspector ──────────────────────────────────────────────────────
-
-    // Поиск по блокам инспектора: без текстовой хирургии по подсвеченному HTML —
-    // матчим textContent блоков, подсвечиваем блок целиком, Enter/Shift+Enter листают.
-    let _ctxSearchBound = false;
-    let _ctxSearchMatches = [];
-    let _ctxSearchIdx = -1;
-
-    function _ctxSearchApply(query) {
-        const body = document.getElementById('scp-ctx-body');
-        const countEl = document.getElementById('scp-ctx-search-count');
-        if (!body) return;
-        body.querySelectorAll('.scp-ctx-hit').forEach(el => el.classList.remove('scp-ctx-hit', 'scp-ctx-hit-current'));
-        _ctxSearchMatches = [];
-        _ctxSearchIdx = -1;
-
-        const q = (query || '').toLowerCase().trim();
-        if (q) {
-            body.querySelectorAll('.scp-ctx-block').forEach(block => {
-                if ((block.textContent || '').toLowerCase().includes(q)) {
-                    block.classList.add('scp-ctx-hit');
-                    _ctxSearchMatches.push(block);
-                }
-            });
-        }
-        if (countEl) countEl.textContent = q ? `${_ctxSearchMatches.length ? '0' : '0'}/${_ctxSearchMatches.length}` : '';
-    }
-
-    function _ctxSearchGo(dir) {
-        if (!_ctxSearchMatches.length) return;
-        _ctxSearchIdx = (_ctxSearchIdx + dir + _ctxSearchMatches.length) % _ctxSearchMatches.length;
-        _ctxSearchMatches.forEach(el => el.classList.remove('scp-ctx-hit-current'));
-        const cur = _ctxSearchMatches[_ctxSearchIdx];
-        cur.classList.add('scp-ctx-hit-current');
-        const body = document.getElementById('scp-ctx-body');
-        if (body) body.scrollTo({ top: cur.offsetTop - 8, behavior: 'smooth' });
-        const countEl = document.getElementById('scp-ctx-search-count');
-        if (countEl) countEl.textContent = `${_ctxSearchIdx + 1}/${_ctxSearchMatches.length}`;
-    }
-
-    function setupContextSearch() {
-        const input = document.getElementById('scp-ctx-search');
-        if (!input) return;
-        input.value = '';
-        _ctxSearchApply('');
-        if (_ctxSearchBound) return;
-        _ctxSearchBound = true;
-        input.addEventListener('input', () => _ctxSearchApply(input.value));
-        input.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') { e.preventDefault(); _ctxSearchGo(e.shiftKey ? -1 : 1); }
-        });
-        document.getElementById('scp-ctx-search-prev')?.addEventListener('click', () => _ctxSearchGo(-1));
-        document.getElementById('scp-ctx-search-next')?.addEventListener('click', () => _ctxSearchGo(1));
-    }
-
-    function _highlightContextText(raw) {
-        const masterRe = /(```[\s\S]*?(?:```|$))|(`[^`\n]*`)|(<\/?([\w:{}_-]+)[^>]*>|<!--[\s\S]*?-->)|(\{\{[^}\n]+\}\})/gi;
-        
-        let m;
-        masterRe.lastIndex = 0;
-        let tempEvents = [];
-        while ((m = masterRe.exec(raw)) !== null) {
-            if (m[1] !== undefined) tempEvents.push({ start: m.index, end: masterRe.lastIndex, type: 'code_block', match: m[1] });
-            else if (m[2] !== undefined) tempEvents.push({ start: m.index, end: masterRe.lastIndex, type: 'inline_code', match: m[2] });
-            else if (m[3] !== undefined) tempEvents.push({ start: m.index, end: masterRe.lastIndex, type: 'tag', match: m[3], tagName: m[4] });
-            else if (m[5] !== undefined) tempEvents.push({ start: m.index, end: masterRe.lastIndex, type: 'macro', match: m[5] });
-        }
-
-        const openStacks = {};
-        const validTags = new Set();
-
-        for (let i = 0; i < tempEvents.length; i++) {
-            const ev = tempEvents[i];
-            if (ev.type === 'tag') {
-                const match = ev.match;
-                if (match.startsWith('<!--') || match.endsWith('/>')) {
-                    validTags.add(ev.start);
-                } else {
-                    const isClose = match.startsWith('</');
-                    const tagName = ev.tagName;
-                    if (!tagName) continue;
-
-                    if (isClose) {
-                        if (openStacks[tagName] && openStacks[tagName].length > 0) {
-                            const openEvIndex = openStacks[tagName].pop();
-                            validTags.add(tempEvents[openEvIndex].start);
-                            validTags.add(ev.start);
-                        }
-                    } else {
-                        if (!openStacks[tagName]) openStacks[tagName] = [];
-                        openStacks[tagName].push(i);
-                    }
-                }
-            }
-        }
-
-        const events = [];
-        for (const ev of tempEvents) {
-            if (ev.type === 'tag' && !validTags.has(ev.start)) continue;
-            events.push([ev.start, ev.end, ev.type, ev.match, ev.tagName]);
-        }
-
-        let html = '', last = 0;
-        const KNOWN = new Set(['system_prompt','character_information','characters','character','lorebook_context','st_system_prompt','persistent_memory','summary_context','lorebook_management','character_management','chat_messages_editing','roleplay_context','entity_definitions','persona_configuration','operational_guidelines','{{user}}_persona', 'tool_calls_system', 'memory_system']);
-        let currentDepth = 0;
-        let emittedAnchors = new Set();
-
-        for (const [start, end, type, match, tagName] of events) {
-            if (start < last) continue;
-            html += escHtml(raw.slice(last, start));
-            
-            if (type === 'tag') {
-                const isClose = match.startsWith('</');
-                const isSelfClose = match.endsWith('/>');
-                const isComment = match.startsWith('<!--');
-
-                let applyDepth;
-                if (isComment || isSelfClose) {
-                    applyDepth = currentDepth;
-                } else if (isClose) {
-                    currentDepth = Math.max(0, currentDepth - 1);
-                    applyDepth = currentDepth;
-                } else {
-                    applyDepth = currentDepth;
-                    currentDepth++;
-                }
-
-                if (!isClose && !isComment && !isSelfClose && tagName) {
-                    if (KNOWN.has(tagName) || tagName.endsWith('_persona')) {
-                        if (!emittedAnchors.has(tagName)) {
-                            emittedAnchors.add(tagName);
-                            html += `<span id="scp-ctx-sec-${tagName}" class="scp-ctx-anchor"></span>`;
-                        }
-                    }
-                }
-                
-                const depthClass = Math.min(applyDepth, 5);
-                html += `<span class="scp-ctx-hl-tag scp-ctx-hl-tag-d${depthClass}">${escHtml(match)}</span>`;
-            } else if (type === 'macro') {
-                html += `<span class="scp-ctx-hl-macro">${escHtml(match)}</span>`;
-            } else if (type === 'code_block' || type === 'inline_code') {
-                html += escHtml(match);
-            }
-            last = end;
-        }
-        html += escHtml(raw.slice(last));
-        return html;
-    }
-
-    function _buildContextInspectorHTML(messages) {
-        const SECTION_LABELS = {
-            'system_prompt': 'Системный промпт',
-            'persistent_memory': 'Постоянная память',
-            'lorebook_context': 'Лорбук',
-            'characters': 'Персонажи',
-            '{{user}}_persona': 'Персона пользователя',
-            'memory_system': 'Управление памятью',
-            'lorebook_management': 'Управление лорбуком',
-            'character_management': 'Управление персонажами',
-            'chat_messages_editing': 'Управление чатом',
-            'tool_calls_system': 'Вызовы инструментов'
-        };
-        const KNOWN_SECS = new Set(Object.keys(SECTION_LABELS));
-        const ALIASES = {
-            'character_information': 'characters',
-            'character': 'characters'
-        };
-        const DISPLAY_ORDER = [
-            'system_prompt',
-            'persistent_memory',
-            'lorebook_context',
-            'characters',
-            '{{user}}_persona',
-            'memory_system',
-            'lorebook_management',
-            'character_management',
-            'chat_messages_editing',
-            'tool_calls_system'
-        ];
-
-        let navHtml = '', bodyHtml = '';
-        let seenSections = new Set();
-        
-        messages.forEach((msg, idx) => {
-            let raw = Array.isArray(msg.content)
-                ? msg.content.map(p => p.type === 'text' ? p.text : '[Image]').join('\n')
-                : (msg.content || '');
-
-            let displayRole = msg.role;
-            if (msg.role === 'user' && raw.includes('"type": "system_notification"')) {
-                displayRole = 'system';
-            }
-
-            const LABELS = { system:'■ SYSTEM', user:'▶ USER', assistant:'◀ ASSISTANT' };
-            const label = (LABELS[displayRole] || displayRole) + (idx > 0 ? ` #${idx}` : '');
-            const blockId = `scp-ctx-b${idx}`;
-
-            navHtml += `<button class="scp-ctx-nav-btn scp-ctx-nav-${displayRole}" data-t="${blockId}">${escHtml(label)}</button>`;
-
-            if (msg.role === 'system') {
-                const tagRe = /<([\w:{}_-]+)[^>]*>/g;
-                let tm;
-                tagRe.lastIndex = 0;
-                let foundMain = [];
-                let foundModules = [];
-
-                while ((tm = tagRe.exec(raw)) !== null) {
-                    let rawTag = tm[1];
-                    let tag = ALIASES[rawTag] ? ALIASES[rawTag] : rawTag;
-                    
-                    const isUserPersona = tag === '{{user}}_persona' || tag.endsWith('_persona');
-                    const key = isUserPersona ? '{{user}}_persona' : tag;
-
-                    if ((KNOWN_SECS.has(key) || isUserPersona) && !seenSections.has(key)) {
-                        seenSections.add(key);
-                        const secLabel = SECTION_LABELS[key] || (isUserPersona ? 'Персона пользователя' : key);
-                        const secId = `scp-ctx-sec-${rawTag}`;
-                        
-                        if (['memory_system','lorebook_management','character_management','chat_messages_editing', 'tool_calls_system'].includes(key)) {
-                            foundModules.push({ key, id: secId, label: secLabel });
-                        } else {
-                            foundMain.push({ key, id: secId, label: secLabel });
-                        }
-                    }
-                }
-
-                const sortFn = (a, b) => {
-                    let idxA = DISPLAY_ORDER.indexOf(a.key);
-                    let idxB = DISPLAY_ORDER.indexOf(b.key);
-                    if (idxA === -1) idxA = 999;
-                    if (idxB === -1) idxB = 999;
-                    return idxA - idxB;
-                };
-
-                foundMain.sort(sortFn);
-                foundModules.sort(sortFn);
-
-                foundMain.forEach(item => {
-                    navHtml += `<button class="scp-ctx-nav-btn scp-ctx-nav-sub" data-t="${item.id}">&nbsp;&nbsp;◦ ${escHtml(item.label)}</button>`;
-                });
-
-                let moduleNavs = '';
-                foundModules.forEach(item => {
-                    moduleNavs += `<button class="scp-ctx-nav-btn scp-ctx-nav-sub" data-t="${item.id}">&nbsp;&nbsp;◦ ${escHtml(item.label)}</button>`;
-                });
-
-                if (moduleNavs) {
-                     navHtml += `<details class="scp-ctx-nav-details" open><summary class="scp-ctx-nav-btn" style="color:var(--scp-text)">▼ Модули</summary>${moduleNavs}</details>`;
-                }
-            }
-
-            const highlighted = _highlightContextText(raw);
-            bodyHtml += `<div class="scp-ctx-block" id="${blockId}">`;
-            bodyHtml += `<div class="scp-ctx-block-header scp-ctx-role-${displayRole}">${escHtml(label)}</div>`;
-            bodyHtml += `<div class="scp-ctx-block-sep"></div>`;
-            bodyHtml += `<div class="scp-ctx-block-body"><pre class="scp-ctx-pre">${highlighted}</pre></div>`;
-            bodyHtml += `</div>`;
-        });
-
-        const styleHtml = `<style>
-        .scp-ctx-hl-tag-d0 { color: #eff6ff !important; }
-        .scp-ctx-hl-tag-d1 { color: #bfdbfe !important; }
-        .scp-ctx-hl-tag-d2 { color: #93c5fd !important; }
-        .scp-ctx-hl-tag-d3 { color: rgb(106, 165, 236) !important; }
-        .scp-ctx-hl-tag-d4 { color: rgb(100, 158, 253) !important; }
-        .scp-ctx-hl-tag-d5 { color: rgb(74, 120, 221) !important; }
-    </style>`;
-
-        return `<div class="scp-ctx-inspector">${styleHtml}<nav class="scp-ctx-nav">${navHtml}</nav><div class="scp-ctx-body" id="scp-ctx-body">${bodyHtml}</div></div>`;
-    }
-
-    let _lastInspectorMessages = [];
-
-    async function openInspector() {
-        const sess = getCurrentSession();
-        const { getEffectiveSettings } = await Promise.resolve().then(function () { return session; });
-        const settings = getEffectiveSettings();
-        const inputEl = document.getElementById('scp-input');
-        const pendingText = inputEl ? inputEl.value.trim() : '';
-        const processedAtts = await _processAttachmentsBeforeSend(state.pendingAttachments, true);
-        
-        const messages = await assembleMessages(sess, settings, pendingText, processedAtts);
-        _lastInspectorMessages = messages;
-
-        const fmtEl = document.getElementById('scp-ctx-formatted');
-        const jsonEl = document.getElementById('scp-ctx-json');
-        const modalEl = document.getElementById('scp-ctx-modal');
-        
-        const modal = modalEl.querySelector('.scp-modal');
-        if (modal) {
-            modal.style.height = '75vh';
-        }
-        
-        const modalBody = modalEl.querySelector('.scp-modal-body');
-        if (modalBody) {
-            modalBody.style.padding = '0';
-            modalBody.style.overflow = 'hidden';
-            modalBody.style.display = 'flex';
-            modalBody.style.flexDirection = 'column';
-            modalBody.style.height = '100%';
-        }
-
-        if (fmtEl) {
-            fmtEl.style.height = '100%';
-            fmtEl.style.flex = '1';
-            fmtEl.style.overflow = 'hidden';
-            fmtEl.style.padding = '0';
-            fmtEl.innerHTML = _buildContextInspectorHTML(messages);
-            
-            setupContextSearch();
-
-            fmtEl.querySelectorAll('.scp-ctx-nav-btn[data-t]').forEach(btn => {
-                btn.addEventListener('click', () => {
-                    const t = document.getElementById(btn.dataset.t);
-                    const bodyContainer = document.getElementById('scp-ctx-body');
-                    if (t && bodyContainer) {
-                        const topPos = t.offsetTop;
-                        bodyContainer.scrollTo({ top: topPos, behavior: 'smooth' });
-                    }
-                });
-            });
-        }
-        if (jsonEl) jsonEl.textContent = JSON.stringify(messages, null, 2);
-        const lsEl = document.getElementById('scp-ctx-lastsent');
-        if (lsEl) {
-            const log = state.requestLog || [];
-            lsEl.textContent = log.length
-                ? log.slice().reverse().map(e =>
-                    `═══ ${new Date(e.ts).toLocaleTimeString()} — ${e.url} ═══\n${JSON.stringify(e.body, null, 2)}`
-                ).join('\n\n')
-                : 'Запросов ещё не было. Журнал хранит последние 5 тел запросов (секреты вымыты) и очищается при перезагрузке страницы.';
-        }
-        modalEl.style.display = 'flex';
-        Promise.resolve().then(function () { return uiWindow; }).then(m => m.bringWindowToFront());
-        
-        setTimeout(() => {
-            const isJsonActive = document.querySelector('.scp-modal-tab.active')?.dataset.tab === 'json';
-            const targetEl = isJsonActive ? jsonEl : document.getElementById('scp-ctx-body');
-            if (targetEl) {
-                const prevBehavior = targetEl.style.scrollBehavior;
-                targetEl.style.scrollBehavior = 'auto';
-                targetEl.scrollTop = targetEl.scrollHeight;
-                targetEl.style.scrollBehavior = prevBehavior;
-            }
-        }, 0);
-    }
-
-    // Facade over the ui-widgets submodule split (preset builders,
-    // sound/changelog/favorites panels, context inspector). Historical import
-    // sites (index.js, api.js, chat-shared lazy refs, ui-settings, prompt-builder,
-    // request-inspector) keep importing everything from here.
-
-    var uiWidgets = /*#__PURE__*/Object.freeze({
-        __proto__: null,
-        _SOUND_PRESETS: _SOUND_PRESETS,
-        _buildContextInspectorHTML: _buildContextInspectorHTML,
-        _highlightContextText: _highlightContextText,
-        get _lastInspectorMessages () { return _lastInspectorMessages; },
-        _synthSound: _synthSound,
-        buildChangelogHTML: buildChangelogHTML,
-        buildPromptPresetManager: buildPromptPresetManager,
-        buildQPSetManager: buildQPSetManager,
-        buildSoundSettingsUI: buildSoundSettingsUI,
-        checkChangelogAutoShow: checkChangelogAutoShow,
-        closeChangelog: closeChangelog,
-        closeFavoritesPanel: closeFavoritesPanel,
-        closePresetPanel: closePresetPanel,
-        openChangelog: openChangelog,
-        openFavoritesPanel: openFavoritesPanel,
-        openInspector: openInspector,
-        openPresetDropdown: openPresetDropdown,
-        playCompletionSound: playCompletionSound,
-        renderFavoritesPanel: renderFavoritesPanel,
-        renderQuickPromptsBar: renderQuickPromptsBar,
-        setupChangelogListeners: setupChangelogListeners,
-        setupContextSearch: setupContextSearch,
-        showQPIconPicker: showQPIconPicker
-    });
-
-    // ─── Журнал «последних отправленных» запросов (инспектор) ───
-    // Ключи с секретами вымываются по имени поля; длинные строки (base64-вложения)
-    // схлопываются в размер. Ключи API ST живут в заголовках — сюда они не попадают,
-    // регулярка подстраховывает custom-эндпоинты.
-    const _SECRET_KEY_RE = /pass(word)?$|password|secret|(^|_)token$|api[_-]?key|authorization/i;
-
-    function redactRequestBody(v, depth = 0) {
-        if (v == null || depth > 8) return v;
-        if (typeof v === 'string') {
-            return v.length > 4000 ? `… (${Math.round(v.length / 1024)} KB)` : v;
-        }
-        if (Array.isArray(v)) return v.map(x => redactRequestBody(x, depth + 1));
-        if (typeof v === 'object') {
-            const out = {};
-            for (const [k, val] of Object.entries(v)) {
-                out[k] = _SECRET_KEY_RE.test(k) ? '***REDACTED***' : redactRequestBody(val, depth + 1);
-            }
-            return out;
-        }
-        return v;
-    }
-
-    function logOutgoingRequest(url, body) {
-        try {
-            state.requestLog.push({ ts: Date.now(), url: String(url).split('?')[0].slice(0, 200), body: redactRequestBody(body) });
-            if (state.requestLog.length > 5) state.requestLog.shift();
-        } catch (_) {}
-    }
-
-    // ни попадать в журнал инспектора, ни получать переписанное тело.
-    const _GEN_BACKEND_RE = /\/api\/backends\/(chat-completions|text-completions)\/(generate|caption-image)(?:\?|$)/;
-
-    let _fetchPatchDepth = 0;
-    let _fetchPatchOrig = null;
-
-    function _patchFetchForGeneration() {
-        if (_fetchPatchDepth++ > 0) return; // внешний вызов уже пропатчил
-        _fetchPatchOrig = window.fetch;
-        window.fetch = async function(...args) {
-            const requestUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url ? args[0].url : '');
-            if (_GEN_BACKEND_RE.test(requestUrl) && args[1] && typeof args[1].body === 'string') {
-                try {
-                    let reqBody = JSON.parse(args[1].body);
-                    logOutgoingRequest(requestUrl, reqBody);
-                    let changed = false;
-
-                    if (reqBody.reasoning_effort === 'auto') { delete reqBody.reasoning_effort; changed = true; }
-                    else if (reqBody.reasoning_effort === 'min') { reqBody.reasoning_effort = 'low'; changed = true; }
-                    else if (reqBody.reasoning_effort === 'max') { reqBody.reasoning_effort = 'high'; changed = true; }
-
-                    if (reqBody.reasoning && typeof reqBody.reasoning === 'object') {
-                        if (reqBody.reasoning.effort === 'auto') { delete reqBody.reasoning.effort; changed = true; }
-                        else if (reqBody.reasoning.effort === 'min') { reqBody.reasoning.effort = 'low'; changed = true; }
-                        else if (reqBody.reasoning.effort === 'max') { reqBody.reasoning.effort = 'high'; changed = true; }
-                    }
-
-                    if (reqBody.custom_prompt_post_processing === '') { delete reqBody.custom_prompt_post_processing; changed = true; }
-                    if (reqBody.request_image_resolution === '') { delete reqBody.request_image_resolution; changed = true; }
-                    if (reqBody.request_image_aspect_ratio === '') { delete reqBody.request_image_aspect_ratio; changed = true; }
-
-                    if (reqBody.chat_completion_source === 'zai' || (typeof reqBody.model === 'string' && reqBody.model.toLowerCase().includes('glm'))) {
-                        if (reqBody.reasoning_effort !== undefined) { delete reqBody.reasoning_effort; changed = true; }
-                        if (reqBody.reasoning !== undefined) { delete reqBody.reasoning; changed = true; }
-                        if (Array.isArray(reqBody.messages)) {
-                            reqBody.messages.forEach(m => { if (m.name !== undefined) { delete m.name; changed = true; } });
-                        }
-                    }
-
-                    if (changed) args[1].body = JSON.stringify(reqBody);
-                } catch(_) {}
-            }
-            return _fetchPatchOrig.apply(this, args);
-        };
-    }
-
-    function _unpatchFetchForGeneration() {
-        if (--_fetchPatchDepth > 0) return;
-        _fetchPatchDepth = 0;
-        if (_fetchPatchOrig) {
-            window.fetch = _fetchPatchOrig;
-            _fetchPatchOrig = null;
-        }
-    }
-
-    // Таймаут одного вызова инструмента: сетевые тулы (search_web/read_url) не должны
-    // вешать весь раунд. Константа вместо настройки — пока ни один сценарий не потребовал другого.
+    // Per-tool-call timeout: network tools (search_web/read_url) must not hang the
+    // whole round. A constant instead of a setting — no scenario has needed otherwise.
     const TOOL_TIMEOUT_MS = 60000;
 
 
@@ -19068,13 +19300,13 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
         nativeTools = resolved.nativeTools;
         const toolsPayload = nativeTools ? { tools: toOpenAITools(), tool_choice: 'auto' } : {};
 
-        // Текстовый протокол: хвост после закрытого tool_call — выдуманный моделью
-        // «результат» инструмента; отсекается на ЛЮБОМ транспорте. Custom-ветка
-        // раньше возвращалась рано и весь этот cut пропускала — fabricated-текст
-        // оставался в сообщении (profile+streaming проходил через генератор, где
-        // cut был). Незакрытый фенс закрывается: без этого cut бессилен (режет
-        // только закрытые блоки), а display-регэксп незакрытого фенса глотает весь
-        // продолжающийся ответ.
+        // Text protocol: the tail after a closed tool_call is a model-fabricated
+        // "tool result"; cut on ANY transport. The custom branch used to return
+        // early and skipped this whole cut — fabricated text stayed in the message
+        // (profile+streaming went through the generator where the cut existed).
+        // An unclosed fence gets closed: without that the cut is powerless (it only
+        // cuts closed blocks) and the display regex for an unclosed fence swallows
+        // the entire continuing answer.
         const cutFabricatedTail = (t) => {
             if (!settings.toolsEnabled || nativeTools) return t;
             const cut = findToolCallCut(t);
@@ -19161,8 +19393,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                 if (textParts.length > 0) t = textParts.join('\n');
             }
 
-            // Прокси (Elysium и подобные) в tool_call-раунде возвращают content,
-            // сериализованный как JSON-строку пустоты: '""'. Это не текст ответа.
+            // Proxies (Elysium and the like) return content in a tool_call round
+            // serialized as an empty JSON string: '""'. That is not reply text.
             if (t === '""' || t === "''") t = '';
 
             return { t, r };
@@ -19202,19 +19434,47 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                     const reader = res.body.getReader();
                     const decoder = new TextDecoder("utf-8");
                     let buffer = "";
+                    // Direct-to-provider fetch (bypasses ST backends, so the fetch-patch
+                    // SSE observer never sees it): track the same aggregate locally.
+                    const customStartTs = Date.now();
+                    let customChunks = 0;
+                    let customBytes = 0;
+                    let customTtfbMs = null;
+                    let customSeenDone = false;
+                    let customParseErrors = 0;
+                    const emitCustomTail = (endReason) => {
+                        _dbgAdd('GEN_HTTP_TAIL', {
+                            run: state.lastGenRunToken ?? null,
+                            path: 'custom',
+                            endReason,
+                            seenDone: customSeenDone,
+                            chunks: customChunks,
+                            bytes: customBytes,
+                            ttfbMs: customTtfbMs,
+                            durationMs: Date.now() - customStartTs,
+                            parseErrors: customParseErrors || undefined,
+                        });
+                    };
 
                     while (true) {
-                        if (abort.signal.aborted) { if (state.abortController === abort) state.abortController = null; return null; }
+                        if (abort.signal.aborted) { if (state.abortController === abort) state.abortController = null; emitCustomTail('aborted'); return null; }
                         const { done, value } = await reader.read();
-                        if (done) break;
-                        
+                        if (done) { emitCustomTail('closed'); break; }
+
+                        customBytes += value?.byteLength || 0;
+                        if (customChunks === 0) customTtfbMs = Date.now() - customStartTs;
+                        customChunks++;
+
                         buffer += decoder.decode(value, { stream: true });
                         const lines = buffer.split('\n');
-                        buffer = lines.pop(); 
+                        buffer = lines.pop();
 
                         for (const line of lines) {
                             const l = line.trim();
-                            if (!l || l.startsWith(':') || l === 'data: [DONE]') continue;
+                            if (!l || l.startsWith(':') || l === 'data: [DONE]') {
+                                if (l === 'data: [DONE]') customSeenDone = true;
+                                continue;
+                            }
                             if (l.startsWith('data: ')) {
                                 try {
                                     const data = JSON.parse(l.slice(6));
@@ -19232,10 +19492,11 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                                         const rMs = reasoningDone && data._finalReasoningMs ? data._finalReasoningMs : (reasoningStartMs !== null ? performance.now() - reasoningStartMs : null);
                                         onChunk(text, reasoning, rMs, reasoningDone);
                                     }
-                                } catch (e) {}
+                                } catch (e) { customParseErrors++; }
                             }
                         }
                     }
+                    if (customParseErrors > 0) _dbgAdd('GEN_SSE_PARSE_ERRORS', { count: customParseErrors });
                 } else {
                     const data = await res.json();
                     const ext = deepExtract(data);
@@ -19247,10 +19508,18 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                 }
             } catch (e) {
                 if (state.abortController === abort) state.abortController = null;
-                // Чужой AbortError (сеть/браузер оборвали fetch без нашего сигнала)
-                // не глотаем — пробрасываем в обработчик ошибок, иначе запрос умирал
-                // молча (BUG-6: ни ответа, ни диалога, частичный текст терялся из вида).
+                // A foreign AbortError (network/browser killed the fetch without our
+                // signal) is not swallowed — rethrow to the error handler, otherwise
+                // the request died silently: no reply, no dialog, partial text lost.
                 if (abort.signal.aborted) return null;
+                if (useStream) {
+                    _dbgAdd('GEN_HTTP_TAIL', {
+                        run: state.lastGenRunToken ?? null,
+                        path: 'custom',
+                        endReason: 'error',
+                        msg: e?.message || String(e),
+                    });
+                }
                 throw e;
             }
 
@@ -19298,11 +19567,11 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
         let asyncGeneratorFn;
 
-        // Перехват window.fetch на время ИНИЦИАЦИИ запроса (sendRequest/processRequest
-        // делают fetch внутри себя): нормализуем тело (reasoning_effort и пр.) и пишем
-        // в журнал инспектора. Scope сужен до бэкенд-эндпоинтов генерации ST, чтобы не
-        // трогать чужие запросы; счётчик вложенности делает restore корректным при
-        // пересекающихся генерациях (раньше внешний finally гасил патч внутренней).
+        // window.fetch interception during request INITIATION (sendRequest/processRequest
+        // fetch internally): normalize the body (reasoning_effort etc.) and record it
+        // in the inspector journal. Scope narrowed to ST generation backend endpoints
+        // so foreign requests are untouched; the nesting counter keeps restore correct
+        // for overlapping generations (an outer finally used to kill the inner patch).
         _patchFetchForGeneration();
 
         try {
@@ -19414,7 +19683,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
             const finishReason = lastValue?.finish_reason || lastValue?.state?.finish_reason || lastValue?.stop_reason || lastValue?.choices?.[0]?.finish_reason;
             const isMaxTokens = finishReason === 'length' || finishReason === 'max_tokens' || finishReason === 'stop_limit';
 
-            // Текстовый протокол: тот же cut на любом транспорте (см. cutFabricatedTail).
+            // Text protocol: the same cut on any transport (see cutFabricatedTail).
             text = cutFabricatedTail(text);
 
             if (state.abortController === abort) state.abortController = null;
@@ -19423,9 +19692,9 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
         const gen = typeof asyncGeneratorFn === 'function' ? asyncGeneratorFn() : asyncGeneratorFn;
 
-        // Стриминг + текстовый протокол: как только закрылся tool_call-блок и модель
-        // начала писать дальше — обрываем генерацию (abort), иначе она додумает
-        // «результат» инструмента. Ответ возвращается усечённым по точке обрыва.
+        // Streaming + text protocol: as soon as a tool_call block closes and the model
+        // starts writing on — abort the generation, otherwise it will hallucinate the
+        // tool "result". The answer is returned truncated at the cut point.
         const tcCutEnabled = !!settings.toolsEnabled && !nativeTools;
         let tcCutAt = null;
         const cutResult = () => tcCutAt === null ? undefined
@@ -19527,6 +19796,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
         // bookkeeping; the mini-try keeps a pre-try throw (settings/DOM) from
         // leaking state.generating (the stuck-flag incident class).
         const run = genCoord.beginRun();
+        state.lastGenRunToken = run.token;
         state.generating = true;
         state.generationStopped = false;
         state.activeToolCalls = [];
@@ -19560,18 +19830,18 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
         let accumulatedReasoning = null;
         let lastRoundPartialText = '';
         let genToolRound = 0;
-        // RAF-throttle стриминга: раньше на каждый чанк (~50-100ms) шёл полный
-        // innerHTML = renderMarkdown(stripMemoryBlock(text)) → O(N²) по ростущей длине.
-        // Теперь обновляем DOM не чаще 60fps — падение CPU без изменения визуального
-        // результата. _rafScheduled гасит дребезг дубль-чанков внутри одного кадра.
+        // Streaming RAF throttle: previously every chunk (~50-100ms) ran a full
+        // innerHTML = renderMarkdown(stripMemoryBlock(text)) → O(N²) over growing length.
+        // DOM now updates at most at 60fps — CPU drops with no visual difference.
+        // _rafScheduled debounces duplicate chunks within one frame.
         let _streamRafScheduled = false;
         let _streamPendingArgs = null;
         let streamRenderer = null;
         let reasoningRenderer = null;
 
         const cleanupCursor = () => {
-            // Сброс pending RAF: мы покидаем контекст стрима, и incidental flush после
-            // удаления эл-та курса мог бы бросать исключение или перерисовать устаревший DOM.
+            // Reset pending RAF: we are leaving the stream context, and an incidental
+            // flush after removing the cursor element could throw or repaint stale DOM.
             _streamRafScheduled = false;
             _streamPendingArgs = null;
             if (streamRenderer) { streamRenderer.destroy(); streamRenderer = null; }
@@ -19624,8 +19894,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                     streamReasoningBlockEl = document.createElement('details');
                     streamReasoningBlockEl.className = 'scp-reasoning-block';
                     streamReasoningBlockEl.style.display = 'none';
-                    // Единая анатомия гармошки с тулами: [метка] [статус-пилюля] [▶].
-                    // Классы пилюли/шеврона общие с 16-tool-calls.css.
+                    // Uniform tool accordion anatomy: [label] [status pill] [▶].
+                    // Pill/chevron classes are shared with 16-tool-calls.css.
                     streamReasoningSummaryEl = document.createElement('summary');
                     streamReasoningSummaryEl.className = 'scp-reasoning-summary';
                     streamReasoningSummaryEl.innerHTML = '<span class="scp-reasoning-label">Размышления</span>'
@@ -19657,9 +19927,9 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                 }
             }
 
-            // RAF throttle: копим последний аргумент-набор, пере-рендер не чаще 60fps.
-            // Visual идентичен: при каждом flush'е рендерим текущий streamAccumText целиком
-            // (как и раньше — никакого дельта-merge), просто режем частоту.
+            // RAF throttle: keep only the latest argument set, re-render at most 60fps.
+            // Visually identical: each flush renders the whole current streamAccumText
+            // (as before — no delta merge), just less often.
             _streamPendingArgs = { text, reasoning, reasoningMs, reasoningDone };
             if (!_streamRafScheduled && streamContentEl) {
                 _streamRafScheduled = true;
@@ -19676,15 +19946,15 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
             }
         };
 
-        // Тот же код рендера, что и раньше, но вызывается из RAF callback'а.
+        // Same render code as before, but invoked from the RAF callback.
         const _streamFlushChunk = ({ text, reasoning, reasoningMs, reasoningDone }) => {
             if (!streamContentEl) return;
             let procReasoning = reasoning || '';
-            // Дешёвые guard'ы: полнотекстовые replace гоняются только когда маркеры есть.
+            // Cheap guards: full-text replaces run only when markers are present.
             let procText = /```memory-update/i.test(text) ? stripMemoryBlock(text) : text;
 
             let tcIndex = 0;
-            // Контент первым: исполненные инструменты соответствуют фенсам контента.
+            // Content first: executed tools map to content fences.
             if (/```tool_call/i.test(procText)) {
                 const resC = extractToolCallPlaceholders(procText, tcIndex);
                 procText = resC.text;
@@ -19709,8 +19979,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                 }
             }
 
-            // Инкрементальный рендер: рендерер фиксирует дельту по безопасным
-            // границам markdown и троттлит через RAF — полный re-render на кадр не нужен.
+            // Incremental render: the renderer commits the delta at safe markdown
+            // boundaries and throttles via RAF — no full re-render per frame.
             streamRenderer.push(procText);
 
             if (state.activeToolCalls.length || tcIndex > 0) {
@@ -19737,7 +20007,10 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                 : (Array.isArray(m.content) ? m.content.filter(p => p.type === 'text').map(p => p.text).join('\n') : '')).join('\n');
             const tokensIn = await estimateTokens(fullPromptText);
 
+            const genStartTs = Date.now();
             _dbgAdd('GEN_START', {
+                run: run.token,
+                path: 'generate',
                 src: settings.connectionSource,
                 profile: settings.connectionProfileId || null,
                 maxTokens: settings.maxTokens,
@@ -19746,8 +20019,9 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                 tokensIn
             });
 
-            // Диагностика, не блокировка: промпт крупнее заявленного окна — в дебаг-лог
-            // для разбора (провайдер вправе молча деградировать, см. GEN_DONE chars:0).
+            // Diagnostics, not enforcement: a prompt larger than the declared window
+            // goes to the debug log for analysis (the provider may silently degrade,
+            // see GEN_DONE chars:0).
             const stCtx = SillyTavern.getContext();
             const stWindow = stCtx.chatCompletionSettings?.openai_max_context
                 || stCtx.textCompletionSettings?.max_context
@@ -19770,9 +20044,10 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
             cleanupCursor();
 
-            // Reasoning без текста — тоже сбой (провайдер проглотил ошибку и вернул
-            // «пустой успех»). Пустой текст при нативных tool_calls — норма (модель
-            // сразу зовёт инструмент), при текстовом протоколе фенс остаётся в text.
+            // Reasoning without text is a failure too (the provider swallowed an error
+            // and returned an "empty success"). Empty text with native tool_calls is
+            // normal (the model calls a tool right away); with the text protocol the
+            // fence stays in text.
             if (result && !String(result.text || '').trim() && !(result.toolCalls || []).length) {
                 toastr.warning('⚠ Генерация не удалась: ИИ вернул пустой ответ (только размышления). Попробуйте повторить или уменьшить контекст.', EXT_DISPLAY, { timeOut: 10000 });
             }
@@ -19785,23 +20060,23 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                 let roundRawToolCalls = result.rawToolCalls || null;
                 let extraHistory = [];
                 let nativeHistory = [];
-                // Анти-цикл: фингерпринты успешно исполненных вызовов за генерацию.
-                // Повтор с теми же аргументами не исполняется — модель получает заметку
-                // и должна уточнить запрос или ответить. Ошибки в Set не попадают: ретрай легален.
+                // Anti-loop: fingerprints of successfully executed calls per generation.
+                // A repeat with the same arguments is not executed — the model gets a
+                // note and must clarify or answer. Errors never enter the Set: a retry is legitimate.
                 const executedToolFingerprints = new Set();
-                // Раунды тулов (перезаписывается каждый раунд): финальный no-tools
-                // проход использует последний, чтобы подложить результаты в промпт.
+                // Tool rounds (overwritten every round): the final no-tools pass uses
+                // the last one to inject the results into the prompt.
                 let roundEntries = [];
 
                 accumulatedText = roundText;
                 accumulatedReasoning = roundReasoning || null;
-                // Текст текущего раунда по состоянию на последний чанк: при Stop
-                // посреди раунда nextResult=null, и без него настримленный кусок
-                // пропадал из финального сообщения, хотя был виден на экране.
+                // Current round text as of the last chunk: on Stop mid-round
+                // nextResult=null, and without it the streamed piece vanished from the
+                // final message although it was visible on screen.
                 lastRoundPartialText = '';
-                // Ретрай пустого continuation — один на всю генерацию, чтобы не зациклиться.
+                // Empty-continuation retry — one per generation, to avoid a loop.
                 let emptyContinuationRetried = false;
-                // Бюджет фазовых ретраев сбоя стрима (planStreamRecovery) на всю генерацию.
+                // Phased stream-failure retry budget (planStreamRecovery) for the whole generation.
                 let streamRetriesLeft = genRetryMax;
 
                 const _updateLiveUI = (tempText = '', tempReasoning = null) => {
@@ -19816,7 +20091,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                     let procText = /```memory-update/i.test(combinedText) ? stripMemoryBlock(combinedText) : combinedText;
                     let tcIndex = 0;
 
-                    // Контент первым: см. комментарий в _streamFlushChunk.
+                    // Content first: see the comment in _streamFlushChunk.
                     if (/```tool_call/i.test(procText)) {
                         const resC = extractToolCallPlaceholders(procText, tcIndex);
                         procText = resC.text;
@@ -19828,10 +20103,10 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                         tcIndex = resR.nextIndex;
                     }
 
-                    // cleanupCursor() после раунда 1 уничтожил рендереры —
-                    // пересоздаём, иначе раунды 2+ идут вслепую (текст не стримится).
-                    // recreated-рендерер с renderedLen=0 при первом push делает полный
-                    // innerHTML-replace — накопленный текст раунда 1 перерисуется корректно.
+                    // cleanupCursor() after round 1 destroyed the renderers — recreate
+                    // them, otherwise rounds 2+ stream blind (text never streams).
+                    // A recreated renderer with renderedLen=0 does a full innerHTML
+                    // replace on the first push — accumulated round-1 text repaints correctly.
                     if (!streamRenderer && streamContentEl) {
                         streamRenderer = createStreamRenderer({ el: streamContentEl, preprocessed: true, onScroll: () => smartScrollToBottom() });
                     }
@@ -19933,14 +20208,14 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                                 entry.result = res;
                                 // Tools report failures via { error } instead of
                                 // throwing (search_web provider fallback, guards) —
-                                // those must show red, not a green 'Готово'.
+                                // those must show red, not the green success pill.
                                 entry.status = (res && typeof res === 'object' && typeof res.error === 'string' && res.error.trim())
                                     ? 'error'
                                     : 'done';
                             }
                             // Successful executions were invisible in the debug log —
                             // the interruption diagnosis needs the full per-tool trail.
-                            _dbgAdd('TOOL_EXECUTED', { toolName: entry.name, status: entry.status, ms: Math.round(performance.now() - t0) });
+                            _dbgAdd('TOOL_EXECUTED', { run: run.token, toolName: entry.name, status: entry.status, ms: Math.round(performance.now() - t0) });
                             if (entry.status === 'done') executedToolFingerprints.add(fingerprint);
                         } catch (e) {
                             const { kind, userMessage } = classifyToolError(e);
@@ -19950,16 +20225,16 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                         }
                     };
 
-                    // Параллельно всё, кроме ask_user — его резолвер DOM-синглтон и он
-                    // останавливает цикл до ответа человека, параллелить его нельзя.
+                    // Everything in parallel except ask_user — its resolver is a DOM
+                    // singleton that blocks the loop until the human answers; it cannot be parallelized.
                     await Promise.all(roundEntries.filter(e => e.name !== 'ask_user').map(execEntry));
                     for (const entry of roundEntries.filter(e => e.name === 'ask_user')) {
                         await execEntry(entry);
                     }
                     _updateLiveUI();
 
-                    // Stop, нажатый во время исполнения инструментов: не запускаем
-                    // следующий раунд — выходим с тем, что успели накопить.
+                    // Stop pressed while tools are executing: do not start the next
+                    // round — exit with whatever has been accumulated so far.
                     if (state.generationStopped || !genCoord.isCurrent(run)) break;
 
                     if (nativeTools) {
@@ -19978,11 +20253,11 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                                 _round: round,
                             });
                         }
-                        // Компакция (паттерн Anthropic clear_tool_uses): результаты всех раундов,
-                        // кроме последнего исполненного, сжимаются в плейсхолдер. Свежий раунд
-                        // обязан остаться verbatim — иначе модель не увидит результаты, ради
-                        // которых вызывала инструменты. assistant.tool_calls не трогаем: API
-                        // требует пары tool_calls → tool-сообщение.
+                        // Compaction (Anthropic clear_tool_uses pattern): results of all
+                        // rounds except the last executed one collapse into a placeholder.
+                        // The freshest round must stay verbatim — otherwise the model never
+                        // sees the results it called the tools for. assistant.tool_calls
+                        // untouched: the API requires tool_calls → tool-message pairs.
                         for (const m of nativeHistory) {
                             if (m.role === 'tool' && m._round < round - 1) {
                                 m.content = `[${m._toolName}: result removed from context to save tokens]`;
@@ -19999,8 +20274,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
                         extraHistory.push({ role: 'user', content: `<tool_results>\n${toolResultsText}\n</tool_results>\n\nCONTINUE your response using these results. Write exactly where you left off.`, _round: round });
 
-                        // Компакция как в native-ветке: свежие результаты обязательны,
-                        // более старые раунды сжимаются в плейсхолдер.
+                        // Compaction as in the native branch: fresh results are mandatory,
+                        // older rounds collapse into a placeholder.
                         for (const eh of extraHistory) {
                             if (eh._round !== undefined && eh._round < round - 1) {
                                 eh.content = `[tool results from round ${eh._round + 1} removed from context to save tokens]`;
@@ -20039,10 +20314,10 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                         if (streamContentEl) streamContentEl.appendChild(cursor2);
                     }, nativeTools);
 
-                    // Пустой continuation (ни текста, ни новых вызовов) — типичный обрыв
-                    // после тривиального результата тула (например, пустой лорбук): модель
-                    // молча останавливается, и финальным текстом остаётся голый tool_call-блок.
-                    // Даём модели один шанс продолжить с явной подсказкой.
+                    // Empty continuation (no text, no new calls) — a typical stall after a
+                    // trivial tool result (e.g. an empty lorebook): the model silently stops
+                    // and the final text is a bare tool_call block. Give the model one chance
+                    // to continue with an explicit nudge.
                     if (nextResult !== null
                         && !String(nextResult.text || '').trim()
                         && !(nextResult.toolCalls || []).length
@@ -20074,10 +20349,10 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                     });
 
                     if (nextResult === null) {
-                        // Сбой стрима раунда: фазовое восстановление (паттерн OpenCode
-                        // session runner). Не началось — повтор как есть; началось —
-                        // частичный текст сохраняется и продолжается с места обрыва.
-                        // Ретрай не расходует toolsMaxRounds.
+                        // Round stream failure: phased recovery (OpenCode session-runner
+                        // pattern). Nothing streamed — retry as-is; something streamed —
+                        // keep the partial text and continue from the break point.
+                        // The retry does not consume toolsMaxRounds.
                         const plan = planStreamRecovery({
                             resultNull: true,
                             partialLen: lastRoundPartialText.trim().length,
@@ -20109,8 +20384,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                         }
                     }
                     if (nextResult === null) {
-                        // Stop посреди раунда: сохраняем настримленный кусок раунда,
-                        // иначе он был бы виден на экране, но потерян в сохранённом тексте.
+                        // Stop mid-round: keep the streamed round piece, otherwise it
+                        // would be visible on screen yet lost from the saved text.
                         if (lastRoundPartialText.trim()) accumulatedText += '\n\n' + lastRoundPartialText;
                         result = { text: accumulatedText, reasoning: accumulatedReasoning };
                         break;
@@ -20129,10 +20404,10 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                     result = { text: accumulatedText, reasoning: accumulatedReasoning };
                 }
 
-                // Раунды исчерпаны (или модель упорно молчит), а текста так и нет:
-                // один финальный проход БЕЗ инструментов. Результаты тулов
-                // подкладываем вручную — _tcTemp-сообщения из истории уже вычищены,
-                // и без них модель не смогла бы ответить по существу.
+                // Rounds exhausted (or the model keeps stalling) with still no text:
+                // one final pass WITHOUT tools. Tool results are injected manually —
+                // the _tcTemp history messages are already cleaned, and without them
+                // the model could not answer on the merits.
                 if (result !== null && state.activeToolCalls.length
                     && !stripToolCallsFromText(result.text || '').trim()
                     && !state.generationStopped && genCoord.isCurrent(run)) {
@@ -20155,8 +20430,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                 }
             }
 
-            // Страховка от «тихого» завершения: инструменты отработали, а текста модель
-            // так и не написала — сообщение не должно рендериться пустым.
+            // Guard against a "silent" completion: the tools ran but the model never
+            // wrote any text — the message must not render empty.
             if (result !== null && state.activeToolCalls.length && !stripToolCallsFromText(result.text || '').trim()) {
                 _dbgAdd('GEN_EMPTY_FINAL_TEXT', { toolCalls: state.activeToolCalls.map(t => t.name) });
                 result.text = (result.text || '') + '\n\n_Модель завершила ответ, не написав текст после вызова инструментов. Попробуйте переспросить или повторить запрос._';
@@ -20164,9 +20439,19 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
             if (result === null) {
                 failReasoningPill('ОБРЫВ');
+                // All callGenerate retries exhausted without any throw: the reply died
+                // quietly. Without this event the path left no trace in the debug log
+                // at all — the message got marked and that was it.
+                _dbgAdd('GEN_INTERRUPTED', {
+                    run: run.token,
+                    path: 'generate',
+                    stopped: state.generationStopped,
+                    partialChars: streamAccumText?.length || 0,
+                    durationMs: Date.now() - genStartTs,
+                });
                 if (streamMsgId && isStreaming && streamAccumText) {
                     const msg = session.messages.find(m => m.id === streamMsgId);
-                    // Сбой (не Stop — тот вышел раньше): частичный текст честно помечаем.
+                    // Failure (not Stop — that exits earlier): honestly mark the partial text.
                     const orphanPartial = !state.generationStopped
                         ? streamAccumText + '\n\n_⚠ Ответ оборван из-за сбоя соединения._'
                         : streamAccumText;
@@ -20233,7 +20518,14 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
             if (tokensOut > 0) recordStat(SM.tokOut, tokensOut);
 
             playCompletionSound();
-            _dbgAdd('GEN_DONE', { chars: fullText?.length || 0, hasReasoning: !!fullReasoning, tokensOut });
+            _dbgAdd('GEN_DONE', {
+                run: run.token,
+                chars: fullText?.length || 0,
+                hasReasoning: !!fullReasoning,
+                tokensOut,
+                durationMs: Date.now() - genStartTs,
+                finishReason: getLastHttpTail()?.finishReason ?? null,
+            });
 
         } catch (err) {
             cleanupCursor();
@@ -20242,9 +20534,9 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
             // content:'' persists into the bucket on the next save.
             if (streamMsgId) {
                 const idx = session.messages.findIndex(m => m.id === streamMsgId);
-                // BUG-6: при обрыве соединения (чужой AbortError) частичный ответ
-                // сохраняем как сообщение — паритет со Stop и watchdog, чтобы
-                // настримленный текст не пропадал вместе с плейсхолдером.
+                // On a connection drop (foreign AbortError) the partial reply is kept as
+                // a message — parity with Stop and the watchdog, so the streamed text
+                // does not vanish together with the placeholder.
                 if (idx >= 0 && !session.messages[idx].content && streamAccumText) {
                     session.messages[idx].content = streamAccumText;
                     session.messages[idx].reasoning = streamAccumReasoning || null;
@@ -20287,20 +20579,20 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                 inputEl.value = userText;
             }
 
-            _dbgAdd('GEN_ERROR', { msg: err?.message || String(err), stack: err?.stack, round: genToolRound, accumulatedChars: accumulatedText.length });
+            _dbgAdd('GEN_ERROR', { run: run.token, msg: err?.message || String(err), stack: err?.stack, round: genToolRound, accumulatedChars: accumulatedText.length });
             console.error(`[${EXT_DISPLAY}] Generation failed:`, err);
 
             failReasoningPill('ОБРЫВ');
             showGenerationError(err);
         } finally {
-            // Сбой/стоп посреди tool-раунда: временные tool-сообщения вычищаем из
-            // живой сессии — на диск они и так не попадают (_stripTempMessages),
-            // но в памяти переживали ошибку и рендерились как обычные сообщения.
+            // Failure/stop mid tool-round: temp tool messages are purged from the live
+            // session — they never hit disk anyway (_stripTempMessages), but in memory
+            // they survived the error and rendered as ordinary messages.
             if (session.messages?.some(m => m._tcTemp)) session.messages = session.messages.filter(m => !m._tcTemp);
             // Stale tool chips after Stop/error: success clears them, error paths
             // did not — guarded so a zombie run's finally never wipes a newer run's.
             if (genCoord.isCurrent(run)) state.activeToolCalls = [];
-            // Зомби-генерация (после смены чата) не трогает флаги новой генерации.
+            // A zombie generation (after a chat switch) must not touch the new generation's flags.
             if (genCoord.endRun(run)) {
                 state.generating = false;
                 setGeneratingState(false);
@@ -20323,6 +20615,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
         if (!targetMsg || targetMsg.role !== 'assistant') return;
 
         const run = genCoord.beginRun();
+        state.lastGenRunToken = run.token;
         state.generating = true;
         state.generationStopped = false;
         state.activeToolCalls = [];
@@ -20343,7 +20636,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
         let isStreaming = false;
         let streamAccumContinuation = '';
         const originalContent = targetMsg.content;
-        // RAF throttle (см. runGenerate для обоснования).
+        // RAF throttle (see runGenerate for the rationale).
         let _contRafScheduled = false;
         let _contPendingText = null;
         let streamRenderer = null;
@@ -20352,7 +20645,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
         if (targetEl) streamContentEl = targetEl.querySelector('.scp-msg-content');
 
         const cleanupCursor = () => {
-            // Аналогично runGenerate: сброс pending RAF при cleanup.
+            // Same as runGenerate: reset pending RAF on cleanup.
             _contRafScheduled = false;
             _contPendingText = null;
             if (streamRenderer) { streamRenderer.destroy(); streamRenderer = null; }
@@ -20422,15 +20715,18 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
         };
 
         try {
-            // Продолжение идёт без tools-цикла: не рекламуем инструменты в промпте,
-            // иначе модель пытается их звать и обрезается GEN_TOOL_CALL_CUT посреди текста.
+            // Continuation runs without the tools loop: tools are not advertised in the
+            // prompt, otherwise the model tries to call them and gets cut by GEN_TOOL_CALL_CUT mid-text.
             const fullMessages = await assembleMessages(session, settings, CONTINUE_PROMPT, null, { noTools: true });
             const fullPromptText = fullMessages.map(m => typeof m.content === 'string' ? m.content
                 : (Array.isArray(m.content) ? m.content.filter(p => p.type === 'text').map(p => p.text).join('\n') : '')).join('\n');
             
             const tokensIn = await estimateTokens(fullPromptText);
 
+            const genStartTs = Date.now();
             _dbgAdd('CONTINUE_START', {
+                run: run.token,
+                path: 'continue',
                 src: settings.connectionSource,
                 maxTokens: settings.maxTokens,
                 streaming: settings.forceStreaming,
@@ -20462,9 +20758,9 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
             if (isMaxTokens) {
                 toastr.warning('Генерация остановлена: достигнут лимит максимальных токенов ответа.', EXT_DISPLAY, { timeOut: 10000 });
             }
-            // Пустое продолжение (reasoning без текста — «пустой успех» провайдера):
-            // без предупреждения пользователь видит нажатие-в-пустоту, как в инциденте
-            // 01:15 из дебаг-лога. Присоединённый одиночный пробел склейки не считается.
+            // Empty continuation (reasoning without text — the provider's "empty success"):
+            // without a warning the user sees a click into the void. A joined single
+            // glue space does not count.
             if (!continuation.trim() && combined.trimEnd().length <= originalContent.trimEnd().length + 1) {
                 toastr.warning('⚠ ИИ не вернул продолжение (пустой ответ). Попробуйте ещё раз.', EXT_DISPLAY, { timeOut: 10000 });
             }
@@ -20484,7 +20780,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
             updateMsgCount(session);
             playCompletionSound();
-            _dbgAdd('CONTINUE_DONE', { chars: continuation?.length || 0, tokensOut });
+            _dbgAdd('CONTINUE_DONE', { run: run.token, chars: continuation?.length || 0, tokensOut, durationMs: Date.now() - genStartTs });
 
         } catch (err) {
             cleanupCursor();
@@ -20495,7 +20791,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                 }
                 return;
             }
-            _dbgAdd('GEN_ERROR', { msg: err?.message || String(err), stack: err?.stack });
+            _dbgAdd('GEN_ERROR', { run: run.token, path: 'continue', msg: err?.message || String(err), stack: err?.stack });
             console.error(`[${EXT_DISPLAY}] Continuation failed:`, err);
 
             showGenerationError(err);
