@@ -1,5 +1,5 @@
 import { EXT_DISPLAY } from '../constants.js';
-import { DBG_STATE, DBG_SKIP } from '../state.js';
+import { DBG_STATE, DBG_SKIP, state } from '../state.js';
 import { getSettings, getCurrentSession, hasSessionOverrides } from '../session.js';
 import { extVersion } from '../version.js';
 import { dumpEventLog, recordEvent } from './util-eventlog.js';
@@ -84,6 +84,37 @@ export function _dbgSetupGlobalErrorHandlers() {
     }
 }
 
+// Dump-side request-log redaction: bodies were secret-redacted at capture time,
+// but message/prompt content is RP data — collapse it to sizes so the dump can
+// be shared in issue reports without leaking the roleplay. Field whitelist, not
+// a blacklist: unknown body fields stay out of the dump.
+function _redactRequestLogDump(log) {
+    try {
+        return (log || []).map(e => {
+            const b = e.body || {};
+            const out = {
+                ts: e.ts,
+                url: e.url,
+                status: e.status,
+                contentType: e.contentType,
+                reqId: e.reqId,
+                model: b.model,
+                max_tokens: b.max_tokens,
+                stream: b.stream,
+            };
+            if (Array.isArray(b.messages)) {
+                out.messages = b.messages.map(m => ({
+                    role: m?.role,
+                    chars: typeof m?.content === 'string' ? m.content.length
+                        : (m?.content == null ? 0 : JSON.stringify(m.content).length),
+                }));
+            }
+            if (typeof b.prompt === 'string') out.promptChars = b.prompt.length;
+            return out;
+        });
+    } catch (_) { return null; }
+}
+
 export function dbgDownload() {
     const ctx = SillyTavern.getContext();
     
@@ -120,6 +151,29 @@ export function dbgDownload() {
     const allExts = Object.keys(ctx.extensionSettings || {}).filter(k => k !== 'disabledExtensions' && typeof ctx.extensionSettings[k] === 'object');
     const enabledExtensions = allExts.filter(ext => !disabledExts.includes(ext));
 
+    // The generation used the COPILOT connection profile (settings.connectionProfileId),
+    // which differs from the active ST profile above — dump its config too, otherwise
+    // the connection a failed request actually went through is missing from the dump.
+    let copilotProfileData = null;
+    try {
+        const copilotSettings = getSettings();
+        if (copilotSettings.connectionSource === 'profile' && copilotSettings.connectionProfileId) {
+            const found = profiles.find(p =>
+                p.id === copilotSettings.connectionProfileId || p.name === copilotSettings.connectionProfileId
+            );
+            if (found) {
+                copilotProfileData = JSON.parse(JSON.stringify(found));
+                if (copilotProfileData['secret-id']) copilotProfileData['secret-id'] = '***REDACTED***';
+            }
+        }
+    } catch (_) {}
+
+    let lastApiError = null;
+    try {
+        const e = window.last_api_error;
+        if (e) lastApiError = typeof e === 'object' ? JSON.stringify(e).slice(0, 2000) : String(e).slice(0, 2000);
+    } catch (_) {}
+
     const stEnv = {
         stVersion: document.getElementById('st_version')?.textContent?.trim() || document.querySelector('.drawer-version')?.textContent?.trim() || window.system_version || 'unknown',
         userAgent: navigator.userAgent,
@@ -134,6 +188,9 @@ export function dbgDownload() {
         hasActiveSessionOverrides: hasSessionOverrides(),
         activeConnectionProfile: activeProfileName,
         activeConnectionProfileData: activeProfileData,
+        copilotConnectionProfileData: copilotProfileData,
+        lastApiError,
+        requestLog: _redactRequestLogDump(state.requestLog),
         connectionProfiles: profiles.map(p => ({
             id: p.id,
             name: p.name,
