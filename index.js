@@ -1191,19 +1191,26 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
     // sets window.localforage / SillyTavern.libs) — nothing to bundle. Read or
     // write failures degrade to the in-memory ring and never break callers.
 
-    const MAX_EVENTS = 150;
+    const MAX_EVENTS = 250;
     const MAX_PAYLOAD_CHARS = 240;
+    // Stack traces are the diagnostic core of these payloads: the 240-char cap cut
+    // them down to a single useless line. A larger budget keeps the first frame and
+    // several stack levels readable.
+    const STACK_PAYLOAD_TYPES = new Set(['GEN_ERROR', 'WINDOW_ERROR', 'UNHANDLED_REJECTION', 'CONSOLE_ERROR']);
+    const MAX_STACK_PAYLOAD_CHARS = 1200;
     const LF_KEY = 'st_copilot_event_log_v1';
 
     // Signal allowlist: rare, significant transitions only. Deliberately excludes
     // the noisy families (LB_*/MEM_*/SEARCH_*/PICKER_*/CHAR_*/PROFILE_*/SWIPE_*/
-    // TEXT_REPLACE_*/SETTINGS_*) and the per-reload boot chatter (SESSION_CREATED/
-    // STORAGE_MIGRATION_V4_INIT/STORAGE_BUCKET_EMPTY_INIT fire on every page load).
+    // TEXT_REPLACE_*/SETTINGS_*). UI-chatter and boot-chatter event types were
+    // deleted outright — if one ever returns, keep it out of this allowlist.
     // Storage/session failures stay in: they are rare and explain data loss.
     const SIGNAL_PREFIXES = ['GEN_', 'TOOL_', 'CONTINUE_'];
     // Apply outcomes live under excluded prefixes (LB_*/CHAR_*) but are rare,
     // user-action results — kept explicitly, like the session/storage transitions.
     const SIGNAL_TYPES = new Set([
+        'PROMPT_CACHE_MISS',
+        'ASK_USER_TIMEOUT',
         'LB_APPLY_DONE',
         'CHAR_APPLY_DONE',
         'CHATEDIT_APPLIED',
@@ -1242,7 +1249,8 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
     function _line(type, payload, ts) {
         let body = '';
         try { body = payload === undefined ? '' : JSON.stringify(payload); } catch (_) { body = String(payload); }
-        if (body.length > MAX_PAYLOAD_CHARS) body = body.slice(0, MAX_PAYLOAD_CHARS) + '…';
+        const cap = STACK_PAYLOAD_TYPES.has(type) ? MAX_STACK_PAYLOAD_CHARS : MAX_PAYLOAD_CHARS;
+        if (body.length > cap) body = body.slice(0, cap) + '…';
         return `${new Date(ts).toISOString()} ${type} ${body}`;
     }
 
@@ -1318,6 +1326,19 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
 
     let _lastDiffTs = 0;
 
+    // Fairness quota for the in-memory ring: a single noisy family must never
+    // evict the rest (the 2026-11-15 TEXT_REPLACE flood class). Aggregation at
+    // emit sites helps, but bulk operations (lorebook apply, memory clear) can
+    // still burst — so the ring itself drops the oldest same-type entry.
+    const DBG_TYPE_QUOTA = 50;
+
+    // Settings keys that toggle on every window open/close or drag: zero
+    // diagnostics value, filtered out of SETTINGS_CHANGED diffs.
+    const DBG_CHANGES_SKIP = new Set([
+        'windowVisible', 'minimized', 'windowX', 'windowY', 'windowW', 'windowH',
+        'iconX', 'iconY', 'opacity', 'ghostModeOpacity',
+    ]);
+
     function _dbgStrip(s) {
         const r = {};
         for (const [k, v] of Object.entries(s)) { if (!DBG_SKIP.has(k)) r[k] = v; }
@@ -1327,6 +1348,15 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
     function _dbgAdd(type, payload) {
         const ts = Date.now();
         DBG_STATE.log.push({ ts, type, payload });
+        let typeCount = 0;
+        let oldestIdx = -1;
+        for (let i = 0; i < DBG_STATE.log.length; i++) {
+            if (DBG_STATE.log[i].type === type) {
+                typeCount++;
+                if (oldestIdx === -1) oldestIdx = i;
+            }
+        }
+        if (typeCount > DBG_TYPE_QUOTA && oldestIdx !== -1) DBG_STATE.log.splice(oldestIdx, 1);
         if (DBG_STATE.log.length > DBG_STATE.MAX) DBG_STATE.log.splice(0, DBG_STATE.log.length - DBG_STATE.MAX);
         recordEvent(type, payload, ts);
     }
@@ -1352,6 +1382,7 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
             const diff = {};
             const keys = new Set([...Object.keys(cur), ...Object.keys(DBG_STATE.snapshot)]);
             for (const k of keys) {
+                if (DBG_CHANGES_SKIP.has(k)) continue;
                 if (JSON.stringify(cur[k]) !== JSON.stringify(DBG_STATE.snapshot[k])) {
                     diff[k] = { prev: DBG_STATE.snapshot[k], now: cur[k] };
                 }
@@ -1382,15 +1413,18 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
         });
 
         if (typeof toastr !== 'undefined') {
+            // Own popups only (title === EXT_DISPLAY): the hook wraps global toastr,
+            // and foreign extensions' popups (DS Comments etc.) fired every reload —
+            // environment noise, not this extension's signal.
             const origToastrError = toastr.error;
             toastr.error = function(message, title, options) {
-                try { _dbgAdd('UI_ERROR_POPUP', { title: title || 'Error', message: String(message) }); } catch(_) {}
+                try { if (title === EXT_DISPLAY) _dbgAdd('UI_ERROR_POPUP', { title, message: String(message) }); } catch(_) {}
                 return origToastrError.apply(toastr, [message, title, options]);
             };
 
             const origToastrWarning = toastr.warning;
             toastr.warning = function(message, title, options) {
-                try { _dbgAdd('UI_WARNING_POPUP', { title: title || 'Warning', message: String(message) }); } catch(_) {}
+                try { if (title === EXT_DISPLAY) _dbgAdd('UI_WARNING_POPUP', { title, message: String(message) }); } catch(_) {}
                 return origToastrWarning.apply(toastr, [message, title, options]);
             };
         }
@@ -2470,7 +2504,6 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
             }
         } else {
             targetFileId = `copilot_sess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.json`;
-            _dbgAdd('STORAGE_MIGRATION_V4_INIT', { targetFileId });
 
             const safeChatId = chatId.replace(/[^a-zA-Z0-9_-]/g, '_');
             payload = await safeLoad(`copilot_sess_${safeChatId}.json`);
@@ -2523,7 +2556,6 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
             _dbgAdd('STORAGE_BUCKET_LOADED', { charId, chatId, fileId: targetFileId, sessionCount: _inMemoryBucket.sessions?.length || 0 });
         } else {
             _inMemoryBucket = { activeSessionId: null, sessions: [] };
-            _dbgAdd('STORAGE_BUCKET_EMPTY_INIT', { charId, chatId, fileId: targetFileId, hadPayload: !!payload });
         }
 
         if (!payload || meta?.format !== 'v4') {
@@ -2759,7 +2791,6 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
             Promise.resolve().then(function () { return featureStats; }).then(m => m.recordStat(m.SM.sess));
         }
         saveSessionsToMetadata();
-        _dbgAdd('SESSION_CREATED', { id: sess.id, name: sess.name, isTemporary });
         return sess;
     }
 
@@ -4039,8 +4070,6 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
     }
 
     function openTextDiffModal(title, originalText, newText) {
-        _dbgAdd('LB_DIFF_MODAL_TOGGLE', { title });
-
         const modal = document.getElementById('scp-diff-modal');
         if (!modal) return;
         
@@ -5436,7 +5465,6 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
     async function openLorebookManager() {
         const overlay = document.getElementById('scp-lb-overlay');
         if (!overlay) return;
-        _dbgAdd('LB_UI_OPEN');
         applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default);
         overlay.style.display = 'flex';
         bringWindowToFront();
@@ -5453,7 +5481,6 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
 
     function closeLorebookManager() {
         document.getElementById('scp-lb-overlay').style.display = 'none';
-        _dbgAdd('LB_UI_CLOSE');
     }
 
     function _applyLBBookCheckState(item, name, s) {
@@ -7997,13 +8024,11 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
         document.body.appendChild(toast);
         toast.style.cursor = 'pointer';
         toast.addEventListener('click', () => {
-            _dbgAdd('MEM_TOAST_DISMISS', { reason: 'click' });
             toast.remove();
         });
         setTimeout(() => {
             toast.style.animation = 'scp-toast-out 0.25s ease forwards';
             setTimeout(() => {
-                _dbgAdd('MEM_TOAST_DISMISS', { reason: 'timeout' });
                 toast.remove();
             }, 260);
         }, 12000);
@@ -12531,8 +12556,6 @@ ${scopeHtml}
 ${resultHtml}
 </div>`;
         item.querySelector('.scp-tool-call-header').addEventListener('click', () => {
-            const isOpen = !item.classList.contains('open');
-            _dbgAdd('TOOL_CALL_HEADER_TOGGLE', { toolId: tc.id, open: isOpen });
             item.classList.toggle('open');
         });
         return item;
@@ -13000,8 +13023,6 @@ ${resultHtml}
     }
 
     function _openImageLightbox(att) {
-        _dbgAdd('ATTACHMENT_LIGHTBOX_OPEN', { isImage: true });
-
         _lightboxScale = 1;
 
         const overlay = _createLightbox();
@@ -13028,8 +13049,6 @@ ${resultHtml}
     }
 
     async function _openTextLightbox(att) {
-        _dbgAdd('ATTACHMENT_LIGHTBOX_OPEN', { isImage: false });
-
         const overlay = _createLightbox();
         const pre = document.createElement('pre');
         pre.className = 'scp-lightbox-text';
@@ -14132,26 +14151,33 @@ ${resultHtml}
     }
 
     async function buildSystemContent(settings, genOpts = {}) {
-        // noTools-запросы (финальный ответ после исчерпания tool-бюджета) собираются
-        // всегда заново: их промпт отличается от кэшированного отсутствием tools-блока.
+        // noTools requests (final answer after the tool budget is exhausted) are always
+        // rebuilt: their prompt differs from the cached one by the missing tools block.
         if (genOpts.noTools) {
             return _buildSystemContentInner(settings, genOpts);
         }
-        // Лёгкая синхронная подпись необходимых входов: быстрый FNV-1a над JSON(settings)
-        // + чар/группа/имена + активный список WI-книг. Страхует от редких кейсов, когда
-        // инвалидация не успела вызваться явным образом (см. invalidateSystemPromptCache).
+        // Light synchronous signature of the relevant inputs: fast FNV-1a over
+        // JSON(settings) + char/group names + active WI book list. Guards the rare
+        // case where invalidation never fired explicitly (see invalidateSystemPromptCache).
         const curSig = _computeSystemPromptSignature(settings);
 
         const decision = decideSystemPromptCache(state, curSig);
         if (decision.useCache) {
-            // Кэш хранит сам Promise<string>, возвращаем его без await — calling code
-            // (assembleMessages)继续保持 `await buildSystemContent(...)` семантику.
+            // The cache stores the Promise<string> itself, returned without await —
+            // the calling code (assembleMessages) keeps the `await buildSystemContent(...)`
+            // semantics either way.
             return state.systemPromptCache;
         }
 
-        // miss — пересобираем, закэшируем Promise, чтобы конкурентные вызовы разделили работу.
-        // Note: deliberately assign cache BEFORE awaiting inside promise — иначе второй
-        // конкурентный вызов собрал бы свой Promise, и параллелизм терялся бы.
+        // Miss — rebuild, cache the Promise so concurrent calls share the work.
+        // Note: deliberately assign cache BEFORE awaiting inside promise — otherwise
+        // the second concurrent call would build its own Promise and parallelism was lost.
+        _dbgAdd('PROMPT_CACHE_MISS', {
+            reason: decision.reason,
+            invalidateReason: state.systemPromptInvalidateReason || null,
+            prevSig: state.systemPromptSig || null,
+            curSig,
+        });
         const promise = (async () => {
             return _buildSystemContentInner(settings);
         })();
@@ -14979,6 +15005,8 @@ ${resultHtml}
         const obs = {
             run: run ?? null,
             reqId: null,
+            rlReq: null,
+            rlTok: null,
             chunks: 0,
             bytes: 0,
             ttfbMs: null,
@@ -15021,6 +15049,8 @@ ${resultHtml}
                     ttfbMs: obs.ttfbMs,
                     durationMs: obs.durationMs,
                     reqId: obs.reqId,
+                    rlReq: obs.rlReq,
+                    rlTok: obs.rlTok,
                 });
             } catch (_) { /* never break the stream */ }
         };
@@ -15073,10 +15103,20 @@ ${resultHtml}
             || response.headers?.get?.('cf-ray')
             || response.headers?.get?.('anthropic-request-id')
             || null;
+        // Provider throttling is an invisible cause of stream cuts: remaining
+        // request/token quotas travel in headers on most OpenAI-compatible backends.
+        const rlReq = response.headers?.get?.('x-ratelimit-remaining-requests')
+            ?? response.headers?.get?.('anthropic-ratelimit-requests-remaining')
+            ?? null;
+        const rlTok = response.headers?.get?.('x-ratelimit-remaining-tokens')
+            ?? response.headers?.get?.('anthropic-ratelimit-tokens-remaining')
+            ?? null;
         if (logEntry) {
             logEntry.status = response.status;
             logEntry.contentType = contentType;
             logEntry.reqId = reqId ? String(reqId).slice(0, 48) : null;
+            logEntry.rlReq = rlReq;
+            logEntry.rlTok = rlTok;
         }
 
         if (!_GEN_STREAM_RE.test(requestUrl)) return undefined;
@@ -15086,6 +15126,8 @@ ${resultHtml}
 
         const wrapped = observeSseStream(response.body, { signal, run: state.lastGenRunToken ?? null });
         wrapped.obs.reqId = logEntry?.reqId ?? null;
+        wrapped.obs.rlReq = rlReq;
+        wrapped.obs.rlTok = rlTok;
         return new Response(wrapped.stream, {
             status: response.status,
             statusText: response.statusText,
@@ -15162,7 +15204,6 @@ ${resultHtml}
     }
 
     function openSearch() {
-        _dbgAdd('SEARCH_TOGGLE', { state: 'open' });
         state.searchOpen = true;
         const bar = document.getElementById('scp-search-bar');
         if (bar) {
@@ -15176,7 +15217,6 @@ ${resultHtml}
     }
 
     function closeSearch() {
-        _dbgAdd('SEARCH_TOGGLE', { state: 'close' });
         state.searchOpen = false;
         state.searchWholeWord = false;
         document.getElementById('scp-search-bar')?.classList.remove('scp-search-open');
@@ -15430,7 +15470,6 @@ ${resultHtml}
     function openChatPicker() {
         const overlay = document.getElementById('scp-picker-overlay');
         if (!overlay) return;
-        _dbgAdd('PICKER_OPEN');
         if (uiWinMod) uiWinMod.applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default);
         _pickerLastIdx = -1;
         renderPickerMessages();
@@ -15439,7 +15478,6 @@ ${resultHtml}
     }
 
     function closeChatPicker() {
-        _dbgAdd('PICKER_CLOSE');
         const overlay = document.getElementById('scp-picker-overlay');
         if (overlay) overlay.style.display = 'none';
     }
@@ -15518,7 +15556,6 @@ ${resultHtml}
                 const curMsg = msgs[curIdx];
 
                 if (e.ctrlKey || e.metaKey) {
-                    _dbgAdd('PICKER_SHORTCUT_TRIGGERED', { type: 'ctrl' });
                     const targetState = !row.classList.contains('selected');
                     body.querySelectorAll('.scp-picker-row').forEach(r => {
                         const ri = parseInt(r.dataset.idx);
@@ -15529,7 +15566,6 @@ ${resultHtml}
                         }
                     });
                 } else if (e.altKey) {
-                     _dbgAdd('PICKER_SHORTCUT_TRIGGERED', { type: 'alt' });
                     const targetState = !row.classList.contains('selected');
                     body.querySelectorAll('.scp-picker-row').forEach(r => {
                         const ri = parseInt(r.dataset.idx);
@@ -15540,7 +15576,6 @@ ${resultHtml}
                         }
                     });
                 } else if (e.shiftKey && _pickerLastIdx >= 0) {
-                    _dbgAdd('PICKER_SHORTCUT_TRIGGERED', { type: 'shift' });
                     const lo = Math.min(_pickerLastIdx, curIdx);
                     const hi = Math.max(_pickerLastIdx, curIdx);
                     const targetState = !row.classList.contains('selected');
@@ -15553,7 +15588,6 @@ ${resultHtml}
                     });
                 } else {
                     const sel = row.classList.toggle('selected');
-                    _dbgAdd('PICKER_TOGGLE_SINGLE', { idx: curIdx, state: sel });
                     cb.classList.toggle('checked', sel);
                     _pickerLastIdx = curIdx;
                 }
@@ -16220,7 +16254,6 @@ ${resultHtml}
                         updateSwipeBar(wrap, session, msg.id);
                     }
                 } else {
-                    _dbgAdd('SWIPE_REGEN_TRIGGERED', { msgId: msg.id });
                     _runSwipeRegen(session, msg.id, wrap);
                 }
             });
@@ -16288,8 +16321,6 @@ ${resultHtml}
         if (!msg || msg.swipes.length < 2) return false;
         const newIdx = msg.swipeIndex + dir;
         if (newIdx < 0 || newIdx >= msg.swipes.length) return false;
-
-        _dbgAdd('SWIPE_NAVIGATE', { msgId, dir, newIdx });
 
         msg.swipeIndex = newIdx;
         msg.content = msg.swipes[newIdx].content;
@@ -16470,6 +16501,8 @@ ${resultHtml}
                 run: run.token,
                 src: settings.connectionSource,
                 profile: settings.connectionProfileId || null,
+                model: apiMod.resolveModelName?.(settings) ?? null,
+                promptSig: fnv1a32(fullPromptText),
                 maxTokens: settings.maxTokens,
                 streaming: settings.forceStreaming,
                 ctxDepth: settings.contextDepth,
@@ -19759,6 +19792,25 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     // longer total-duration cap instead (see _genTimeouts.nonStreamMs). Fire =
     // abort + marked error so the UI shows it instead of hanging silently.
 
+    // Model name actually resolved for this generation's connection settings at
+    // GEN time. The debug dump can only show what the profile says later — the
+    // profile/model may have been switched since the failing request.
+    function resolveModelName(settings) {
+        try {
+            if (settings.connectionSource === 'custom') return settings.customModel || null;
+            if (settings.connectionSource === 'profile' && settings.connectionProfileId) {
+                const ctx = SillyTavern.getContext();
+                const service = ctx?.ConnectionManagerRequestService;
+                let profiles = [];
+                if (service && typeof service.getSupportedProfiles === 'function') profiles = service.getSupportedProfiles();
+                else profiles = ctx?.extensionSettings?.connectionManager?.profiles || [];
+                const found = profiles.find(p => p.id === settings.connectionProfileId || p.name === settings.connectionProfileId);
+                return found?.model || null;
+            }
+            return null;
+        } catch (_) { return null; }
+    }
+
     async function callGenerate(session, settings, pendingText, onChunk, nativeTools = false, genOpts = {}) {
         let stalled = false;
         let stallTimer = null;
@@ -20013,6 +20065,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                 path: 'generate',
                 src: settings.connectionSource,
                 profile: settings.connectionProfileId || null,
+                model: resolveModelName(settings),
+                promptSig: fnv1a32(fullPromptText),
                 maxTokens: settings.maxTokens,
                 streaming: settings.forceStreaming,
                 ctxDepth: settings.contextDepth,
@@ -20608,8 +20662,6 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     }
 
     async function runContinue(session, targetMsgId) {
-        _dbgAdd('CONTINUE_TRIGGERED', { targetMsgId });
-        
         if (state.generating) return;
         const targetMsg = session.messages.find(m => m.id === targetMsgId);
         if (!targetMsg || targetMsg.role !== 'assistant') return;
@@ -20727,7 +20779,10 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
             _dbgAdd('CONTINUE_START', {
                 run: run.token,
                 path: 'continue',
+                targetMsgId,
                 src: settings.connectionSource,
+                model: resolveModelName(settings),
+                promptSig: fnv1a32(fullPromptText),
                 maxTokens: settings.maxTokens,
                 streaming: settings.forceStreaming,
                 ctxDepth: settings.contextDepth,
@@ -20819,6 +20874,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
         logOutgoingRequest: logOutgoingRequest,
         planStreamRecovery: planStreamRecovery,
         redactRequestBody: redactRequestBody,
+        resolveModelName: resolveModelName,
         resolveUseStream: resolveUseStream,
         runContinue: runContinue,
         runGenerate: runGenerate
