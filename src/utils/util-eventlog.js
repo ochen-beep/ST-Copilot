@@ -14,8 +14,13 @@
 // sets window.localforage / SillyTavern.libs) — nothing to bundle. Read or
 // write failures degrade to the in-memory ring and never break callers.
 
-const MAX_EVENTS = 150;
+const MAX_EVENTS = 250;
 const MAX_PAYLOAD_CHARS = 240;
+// Stack traces are the diagnostic core of these payloads: the 240-char cap cut
+// them down to a single useless line. A larger budget keeps the first frame and
+// several stack levels readable.
+const STACK_PAYLOAD_TYPES = new Set(['GEN_ERROR', 'WINDOW_ERROR', 'UNHANDLED_REJECTION', 'CONSOLE_ERROR']);
+const MAX_STACK_PAYLOAD_CHARS = 1200;
 const LF_KEY = 'st_copilot_event_log_v1';
 
 // Signal allowlist: rare, significant transitions only. Deliberately excludes
@@ -67,7 +72,8 @@ function _lf() {
 function _line(type, payload, ts) {
     let body = '';
     try { body = payload === undefined ? '' : JSON.stringify(payload); } catch (_) { body = String(payload); }
-    if (body.length > MAX_PAYLOAD_CHARS) body = body.slice(0, MAX_PAYLOAD_CHARS) + '…';
+    const cap = STACK_PAYLOAD_TYPES.has(type) ? MAX_STACK_PAYLOAD_CHARS : MAX_PAYLOAD_CHARS;
+    if (body.length > cap) body = body.slice(0, cap) + '…';
     return `${new Date(ts).toISOString()} ${type} ${body}`;
 }
 

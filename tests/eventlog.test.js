@@ -55,20 +55,26 @@ describe('util-eventlog', () => {
         expect(dump).not.toContain('LB_PROPOSAL');
     });
 
-    it('ring caps at 150 events', async () => {
+    it('ring caps at 250 events', async () => {
         const { recordEvent, dumpEventLog } = await import('../src/utils/util-eventlog.js');
-        for (let i = 0; i < 200; i++) recordEvent('GEN_DONE', { i });
+        for (let i = 0; i < 300; i++) recordEvent('GEN_DONE', { i });
         const lines = dumpEventLog().split('\n');
-        expect(lines.length).toBe(150);
+        expect(lines.length).toBe(250);
         expect(lines[0]).toContain('"i":50');
-        expect(lines[149]).toContain('"i":199');
+        expect(lines[249]).toContain('"i":299');
     });
 
-    it('payload is truncated in the stored line', async () => {
+    it('payload is truncated in the stored line; stack types get a larger budget', async () => {
         const { recordEvent, dumpEventLog } = await import('../src/utils/util-eventlog.js');
-        recordEvent('GEN_ERROR', { msg: 'x'.repeat(1000) });
-        const line = dumpEventLog();
+        recordEvent('GEN_DONE', { msg: 'x'.repeat(1000) });
+        let line = dumpEventLog();
         expect(line.length).toBeLessThan(300);
+        expect(line.endsWith('…')).toBe(true);
+
+        recordEvent('GEN_ERROR', { msg: 'x'.repeat(1500) });
+        line = dumpEventLog().split('\n').find(l => l.includes('GEN_ERROR'));
+        expect(line.length).toBeGreaterThan(1000);
+        expect(line.length).toBeLessThan(1300);
         expect(line.endsWith('…')).toBe(true);
     });
 
@@ -125,5 +131,17 @@ describe('util-eventlog', () => {
         expect(dump).toContain('GEN_DONE');
         expect(dump).not.toContain('PICKER_CLOSE');
         expect(storeObj.store.get('st_copilot_event_log_v1').some(l => l.includes('GEN_DONE'))).toBe(true);
+    });
+
+    it('_dbgAdd ring enforces per-type quota — a flood cannot evict other types', async () => {
+        const { _dbgAdd } = await import('../src/utils/util-debug.js');
+        const { DBG_STATE } = await import('../src/state.js');
+        DBG_STATE.log.length = 0;
+        _dbgAdd('GEN_DONE', { anchor: true });
+        for (let i = 0; i < 60; i++) _dbgAdd('LB_PROPOSAL_CARD_RENDER', { i });
+        const types = DBG_STATE.log.map(e => e.type);
+        expect(types.filter(t => t === 'LB_PROPOSAL_CARD_RENDER').length).toBe(50);
+        expect(types.some(t => t === 'GEN_DONE')).toBe(true);
+        DBG_STATE.log.length = 0;
     });
 });

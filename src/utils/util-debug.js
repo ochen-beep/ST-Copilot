@@ -6,6 +6,19 @@ import { dumpEventLog, recordEvent } from './util-eventlog.js';
 
 let _lastDiffTs = 0;
 
+// Fairness quota for the in-memory ring: a single noisy family must never
+// evict the rest (the 2026-11-15 TEXT_REPLACE flood class). Aggregation at
+// emit sites helps, but bulk operations (lorebook apply, memory clear) can
+// still burst — so the ring itself drops the oldest same-type entry.
+const DBG_TYPE_QUOTA = 50;
+
+// Settings keys that toggle on every window open/close or drag: zero
+// diagnostics value, filtered out of SETTINGS_CHANGED diffs.
+const DBG_CHANGES_SKIP = new Set([
+    'windowVisible', 'minimized', 'windowX', 'windowY', 'windowW', 'windowH',
+    'iconX', 'iconY', 'opacity', 'ghostModeOpacity',
+]);
+
 export function _dbgStrip(s) {
     const r = {};
     for (const [k, v] of Object.entries(s)) { if (!DBG_SKIP.has(k)) r[k] = v; }
@@ -15,6 +28,15 @@ export function _dbgStrip(s) {
 export function _dbgAdd(type, payload) {
     const ts = Date.now();
     DBG_STATE.log.push({ ts, type, payload });
+    let typeCount = 0;
+    let oldestIdx = -1;
+    for (let i = 0; i < DBG_STATE.log.length; i++) {
+        if (DBG_STATE.log[i].type === type) {
+            typeCount++;
+            if (oldestIdx === -1) oldestIdx = i;
+        }
+    }
+    if (typeCount > DBG_TYPE_QUOTA && oldestIdx !== -1) DBG_STATE.log.splice(oldestIdx, 1);
     if (DBG_STATE.log.length > DBG_STATE.MAX) DBG_STATE.log.splice(0, DBG_STATE.log.length - DBG_STATE.MAX);
     recordEvent(type, payload, ts);
 }
@@ -40,6 +62,7 @@ export function _dbgDiffSettings() {
         const diff = {};
         const keys = new Set([...Object.keys(cur), ...Object.keys(DBG_STATE.snapshot)]);
         for (const k of keys) {
+            if (DBG_CHANGES_SKIP.has(k)) continue;
             if (JSON.stringify(cur[k]) !== JSON.stringify(DBG_STATE.snapshot[k])) {
                 diff[k] = { prev: DBG_STATE.snapshot[k], now: cur[k] };
             }
@@ -70,15 +93,18 @@ export function _dbgSetupGlobalErrorHandlers() {
     });
 
     if (typeof toastr !== 'undefined') {
+        // Own popups only (title === EXT_DISPLAY): the hook wraps global toastr,
+        // and foreign extensions' popups (DS Comments etc.) fired every reload —
+        // environment noise, not this extension's signal.
         const origToastrError = toastr.error;
         toastr.error = function(message, title, options) {
-            try { _dbgAdd('UI_ERROR_POPUP', { title: title || 'Error', message: String(message) }); } catch(_) {}
+            try { if (title === EXT_DISPLAY) _dbgAdd('UI_ERROR_POPUP', { title, message: String(message) }); } catch(_) {}
             return origToastrError.apply(toastr, [message, title, options]);
         };
 
         const origToastrWarning = toastr.warning;
         toastr.warning = function(message, title, options) {
-            try { _dbgAdd('UI_WARNING_POPUP', { title: title || 'Warning', message: String(message) }); } catch(_) {}
+            try { if (title === EXT_DISPLAY) _dbgAdd('UI_WARNING_POPUP', { title, message: String(message) }); } catch(_) {}
             return origToastrWarning.apply(toastr, [message, title, options]);
         };
     }
