@@ -72,6 +72,8 @@ export function observeSseStream(source, { signal = null, run = null } = {}) {
     const obs = {
         run: run ?? null,
         reqId: null,
+        rlReq: null,
+        rlTok: null,
         chunks: 0,
         bytes: 0,
         ttfbMs: null,
@@ -114,6 +116,8 @@ export function observeSseStream(source, { signal = null, run = null } = {}) {
                 ttfbMs: obs.ttfbMs,
                 durationMs: obs.durationMs,
                 reqId: obs.reqId,
+                rlReq: obs.rlReq,
+                rlTok: obs.rlTok,
             });
         } catch (_) { /* never break the stream */ }
     };
@@ -166,10 +170,20 @@ function _observeGenResponse(requestUrl, response, logEntry, signal) {
         || response.headers?.get?.('cf-ray')
         || response.headers?.get?.('anthropic-request-id')
         || null;
+    // Provider throttling is an invisible cause of stream cuts: remaining
+    // request/token quotas travel in headers on most OpenAI-compatible backends.
+    const rlReq = response.headers?.get?.('x-ratelimit-remaining-requests')
+        ?? response.headers?.get?.('anthropic-ratelimit-requests-remaining')
+        ?? null;
+    const rlTok = response.headers?.get?.('x-ratelimit-remaining-tokens')
+        ?? response.headers?.get?.('anthropic-ratelimit-tokens-remaining')
+        ?? null;
     if (logEntry) {
         logEntry.status = response.status;
         logEntry.contentType = contentType;
         logEntry.reqId = reqId ? String(reqId).slice(0, 48) : null;
+        logEntry.rlReq = rlReq;
+        logEntry.rlTok = rlTok;
     }
 
     if (!_GEN_STREAM_RE.test(requestUrl)) return undefined;
@@ -179,6 +193,8 @@ function _observeGenResponse(requestUrl, response, logEntry, signal) {
 
     const wrapped = observeSseStream(response.body, { signal, run: state.lastGenRunToken ?? null });
     wrapped.obs.reqId = logEntry?.reqId ?? null;
+    wrapped.obs.rlReq = rlReq;
+    wrapped.obs.rlTok = rlTok;
     return new Response(wrapped.stream, {
         status: response.status,
         statusText: response.statusText,

@@ -27,6 +27,8 @@ const SIGNAL_PREFIXES = ['GEN_', 'TOOL_', 'CONTINUE_'];
 // Apply outcomes live under excluded prefixes (LB_*/CHAR_*) but are rare,
 // user-action results — kept explicitly, like the session/storage transitions.
 const SIGNAL_TYPES = new Set([
+    'PROMPT_CACHE_MISS',
+    'ASK_USER_TIMEOUT',
     'LB_APPLY_DONE',
     'CHAR_APPLY_DONE',
     'CHATEDIT_APPLIED',

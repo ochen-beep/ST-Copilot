@@ -12,7 +12,7 @@ import { renderProposalCard, appendLBHistoryEl } from '../features/feature-loreb
 import { parseCharChangesFromText, stripCharChangesBlock, parseCharCreationFromText, stripCharCreationBlock } from '../features/feature-character-engine.js';
 import { renderCharProposalCard, renderCharCreationCard } from '../features/feature-character-ui.js';
 import { normalizeCharNamesInBlock } from '../utils/util-text.js';
-import { cacheKey } from '../utils/util-hash.js';
+import { cacheKey, fnv1a32 } from '../utils/util-hash.js';
 import { discoverProposalBlocks } from '../utils/util-block-discovery.js';
 import { createStreamRenderer } from './render/stream-renderer.js';
 import { computeRenderFrom } from './render/render-window.js';
@@ -232,6 +232,8 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
             run: run.token,
             src: settings.connectionSource,
             profile: settings.connectionProfileId || null,
+            model: apiMod.resolveModelName?.(settings) ?? null,
+            promptSig: fnv1a32(fullPromptText),
             maxTokens: settings.maxTokens,
             streaming: settings.forceStreaming,
             ctxDepth: settings.contextDepth,

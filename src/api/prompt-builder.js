@@ -28,26 +28,33 @@ import { playCompletionSound } from '.././ui/ui-widgets.js';
 
 
 export async function buildSystemContent(settings, genOpts = {}) {
-    // noTools-запросы (финальный ответ после исчерпания tool-бюджета) собираются
-    // всегда заново: их промпт отличается от кэшированного отсутствием tools-блока.
+    // noTools requests (final answer after the tool budget is exhausted) are always
+    // rebuilt: their prompt differs from the cached one by the missing tools block.
     if (genOpts.noTools) {
         return _buildSystemContentInner(settings, genOpts);
     }
-    // Лёгкая синхронная подпись необходимых входов: быстрый FNV-1a над JSON(settings)
-    // + чар/группа/имена + активный список WI-книг. Страхует от редких кейсов, когда
-    // инвалидация не успела вызваться явным образом (см. invalidateSystemPromptCache).
+    // Light synchronous signature of the relevant inputs: fast FNV-1a over
+    // JSON(settings) + char/group names + active WI book list. Guards the rare
+    // case where invalidation never fired explicitly (see invalidateSystemPromptCache).
     const curSig = _computeSystemPromptSignature(settings);
 
     const decision = decideSystemPromptCache(state, curSig);
     if (decision.useCache) {
-        // Кэш хранит сам Promise<string>, возвращаем его без await — calling code
-        // (assembleMessages)继续保持 `await buildSystemContent(...)` семантику.
+        // The cache stores the Promise<string> itself, returned without await —
+        // the calling code (assembleMessages) keeps the `await buildSystemContent(...)`
+        // semantics either way.
         return state.systemPromptCache;
     }
 
-    // miss — пересобираем, закэшируем Promise, чтобы конкурентные вызовы разделили работу.
-    // Note: deliberately assign cache BEFORE awaiting inside promise — иначе второй
-    // конкурентный вызов собрал бы свой Promise, и параллелизм терялся бы.
+    // Miss — rebuild, cache the Promise so concurrent calls share the work.
+    // Note: deliberately assign cache BEFORE awaiting inside promise — otherwise
+    // the second concurrent call would build its own Promise and parallelism was lost.
+    _dbgAdd('PROMPT_CACHE_MISS', {
+        reason: decision.reason,
+        invalidateReason: state.systemPromptInvalidateReason || null,
+        prevSig: state.systemPromptSig || null,
+        curSig,
+    });
     const promise = (async () => {
         return _buildSystemContentInner(settings);
     })();

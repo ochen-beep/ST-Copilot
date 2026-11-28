@@ -579,6 +579,25 @@ async function _callGenerateInner(session, settings, pendingText, onChunk, nativ
 // longer total-duration cap instead (see _genTimeouts.nonStreamMs). Fire =
 // abort + marked error so the UI shows it instead of hanging silently.
 
+// Model name actually resolved for this generation's connection settings at
+// GEN time. The debug dump can only show what the profile says later — the
+// profile/model may have been switched since the failing request.
+export function resolveModelName(settings) {
+    try {
+        if (settings.connectionSource === 'custom') return settings.customModel || null;
+        if (settings.connectionSource === 'profile' && settings.connectionProfileId) {
+            const ctx = SillyTavern.getContext();
+            const service = ctx?.ConnectionManagerRequestService;
+            let profiles = [];
+            if (service && typeof service.getSupportedProfiles === 'function') profiles = service.getSupportedProfiles();
+            else profiles = ctx?.extensionSettings?.connectionManager?.profiles || [];
+            const found = profiles.find(p => p.id === settings.connectionProfileId || p.name === settings.connectionProfileId);
+            return found?.model || null;
+        }
+        return null;
+    } catch (_) { return null; }
+}
+
 export async function callGenerate(session, settings, pendingText, onChunk, nativeTools = false, genOpts = {}) {
     let stalled = false;
     let stallTimer = null;
@@ -833,6 +852,8 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
             path: 'generate',
             src: settings.connectionSource,
             profile: settings.connectionProfileId || null,
+            model: resolveModelName(settings),
+            promptSig: fnv1a32(fullPromptText),
             maxTokens: settings.maxTokens,
             streaming: settings.forceStreaming,
             ctxDepth: settings.contextDepth,
@@ -1547,6 +1568,8 @@ export async function runContinue(session, targetMsgId) {
             path: 'continue',
             targetMsgId,
             src: settings.connectionSource,
+            model: resolveModelName(settings),
+            promptSig: fnv1a32(fullPromptText),
             maxTokens: settings.maxTokens,
             streaming: settings.forceStreaming,
             ctxDepth: settings.contextDepth,
