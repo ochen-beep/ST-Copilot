@@ -1428,8 +1428,6 @@ export function _joinContinuation(existing, continuation) {
 }
 
 export async function runContinue(session, targetMsgId) {
-    _dbgAdd('CONTINUE_TRIGGERED', { targetMsgId });
-    
     if (state.generating) return;
     const targetMsg = session.messages.find(m => m.id === targetMsgId);
     if (!targetMsg || targetMsg.role !== 'assistant') return;
@@ -1547,6 +1545,7 @@ export async function runContinue(session, targetMsgId) {
         _dbgAdd('CONTINUE_START', {
             run: run.token,
             path: 'continue',
+            targetMsgId,
             src: settings.connectionSource,
             maxTokens: settings.maxTokens,
             streaming: settings.forceStreaming,

@@ -1,5 +1,4 @@
 import { escHtml } from './util-dom.js';
-import { _dbgAdd } from './util-debug.js';
 
 export function computeLCS(a, b) {
     const m = a.length, n = b.length;
@@ -168,8 +167,6 @@ export function renderDiffSplit(original, modified) {
 }
 
 export function openTextDiffModal(title, originalText, newText) {
-    _dbgAdd('LB_DIFF_MODAL_TOGGLE', { title });
-
     const modal = document.getElementById('scp-diff-modal');
     if (!modal) return;
     

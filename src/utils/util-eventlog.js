@@ -20,8 +20,8 @@ const LF_KEY = 'st_copilot_event_log_v1';
 
 // Signal allowlist: rare, significant transitions only. Deliberately excludes
 // the noisy families (LB_*/MEM_*/SEARCH_*/PICKER_*/CHAR_*/PROFILE_*/SWIPE_*/
-// TEXT_REPLACE_*/SETTINGS_*) and the per-reload boot chatter (SESSION_CREATED/
-// STORAGE_MIGRATION_V4_INIT/STORAGE_BUCKET_EMPTY_INIT fire on every page load).
+// TEXT_REPLACE_*/SETTINGS_*). UI-chatter and boot-chatter event types were
+// deleted outright — if one ever returns, keep it out of this allowlist.
 // Storage/session failures stay in: they are rare and explain data loss.
 const SIGNAL_PREFIXES = ['GEN_', 'TOOL_', 'CONTINUE_'];
 // Apply outcomes live under excluded prefixes (LB_*/CHAR_*) but are rare,

@@ -25,7 +25,6 @@ import { _openImageLightbox, _openTextLightbox } from '../features/feature-attac
 import { apiMod, uiWinMod, uiWdgMod, uiSetMod, featCharUiMod, _renderFromBySession } from './chat-shared.js';
 import { renderSession } from './session-view.js';
 export function openSearch() {
-    _dbgAdd('SEARCH_TOGGLE', { state: 'open' });
     state.searchOpen = true;
     const bar = document.getElementById('scp-search-bar');
     if (bar) {
@@ -39,7 +38,6 @@ export function openSearch() {
 }
 
 export function closeSearch() {
-    _dbgAdd('SEARCH_TOGGLE', { state: 'close' });
     state.searchOpen = false;
     state.searchWholeWord = false;
     document.getElementById('scp-search-bar')?.classList.remove('scp-search-open');

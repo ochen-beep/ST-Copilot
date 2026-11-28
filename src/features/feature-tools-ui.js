@@ -73,8 +73,6 @@ export function createToolCallEl(tc) {
 ${resultHtml}
 </div>`;
     item.querySelector('.scp-tool-call-header').addEventListener('click', () => {
-        const isOpen = !item.classList.contains('open');
-        _dbgAdd('TOOL_CALL_HEADER_TOGGLE', { toolId: tc.id, open: isOpen });
         item.classList.toggle('open');
     });
     return item;

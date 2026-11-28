@@ -299,7 +299,6 @@ export async function initChatBucket({ forceReset = false } = {}) {
         }
     } else {
         targetFileId = `copilot_sess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.json`;
-        _dbgAdd('STORAGE_MIGRATION_V4_INIT', { targetFileId });
 
         const safeChatId = chatId.replace(/[^a-zA-Z0-9_-]/g, '_');
         payload = await safeLoad(`copilot_sess_${safeChatId}.json`);
@@ -352,7 +351,6 @@ export async function initChatBucket({ forceReset = false } = {}) {
         _dbgAdd('STORAGE_BUCKET_LOADED', { charId, chatId, fileId: targetFileId, sessionCount: _inMemoryBucket.sessions?.length || 0 });
     } else {
         _inMemoryBucket = { activeSessionId: null, sessions: [] };
-        _dbgAdd('STORAGE_BUCKET_EMPTY_INIT', { charId, chatId, fileId: targetFileId, hadPayload: !!payload });
     }
 
     if (!payload || meta?.format !== 'v4') {

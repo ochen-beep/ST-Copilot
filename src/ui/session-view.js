@@ -1,7 +1,6 @@
 import { EXT_DISPLAY, I, THEME_PRESETS } from '../constants.js';
 import { state } from '../state.js';
 import { getSettings, saveSettings, getCurrentSession, saveSessionsToMetadata, deleteMsg, truncateAfter, truncateFrom, expandMacros, getEffectiveSettings, getBindingKey, initChatBucket, isMessageStarred, toggleStarMessage } from '../session.js';
-import { _dbgAdd } from '../utils/util-debug.js';
 import { genCoord } from '../utils/util-coordinator.js';
 import { escHtml, autoResize, showCustomDialog, copyText } from '../utils/util-dom.js';
 import { getCharInfo } from '../utils/util-st.js';
@@ -627,7 +626,6 @@ export function createMsgEl(msg) {
                     updateSwipeBar(wrap, session, msg.id);
                 }
             } else {
-                _dbgAdd('SWIPE_REGEN_TRIGGERED', { msgId: msg.id });
                 _runSwipeRegen(session, msg.id, wrap);
             }
         });

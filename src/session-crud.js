@@ -68,7 +68,6 @@ export function createSession(name, isTemporary = false, recordStats = true) {
         import('./features/feature-stats.js').then(m => m.recordStat(m.SM.sess));
     }
     saveSessionsToMetadata();
-    _dbgAdd('SESSION_CREATED', { id: sess.id, name: sess.name, isTemporary });
     return sess;
 }
 

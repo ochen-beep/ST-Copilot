@@ -53,8 +53,6 @@ export function navigateSwipe(session, msgId, dir) {
     const newIdx = msg.swipeIndex + dir;
     if (newIdx < 0 || newIdx >= msg.swipes.length) return false;
 
-    _dbgAdd('SWIPE_NAVIGATE', { msgId, dir, newIdx });
-
     msg.swipeIndex = newIdx;
     msg.content = msg.swipes[newIdx].content;
     msg.reasoning = msg.swipes[newIdx].reasoning || null;

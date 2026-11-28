@@ -56,7 +56,6 @@ let _pickerLastIdx = -1;
 export function openChatPicker() {
     const overlay = document.getElementById('scp-picker-overlay');
     if (!overlay) return;
-    _dbgAdd('PICKER_OPEN');
     if (uiWinMod) uiWinMod.applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default);
     _pickerLastIdx = -1;
     renderPickerMessages();
@@ -65,7 +64,6 @@ export function openChatPicker() {
 }
 
 export function closeChatPicker() {
-    _dbgAdd('PICKER_CLOSE');
     const overlay = document.getElementById('scp-picker-overlay');
     if (overlay) overlay.style.display = 'none';
 }
@@ -144,7 +142,6 @@ export function renderPickerMessages() {
             const curMsg = msgs[curIdx];
 
             if (e.ctrlKey || e.metaKey) {
-                _dbgAdd('PICKER_SHORTCUT_TRIGGERED', { type: 'ctrl' });
                 const targetState = !row.classList.contains('selected');
                 body.querySelectorAll('.scp-picker-row').forEach(r => {
                     const ri = parseInt(r.dataset.idx);
@@ -155,7 +152,6 @@ export function renderPickerMessages() {
                     }
                 });
             } else if (e.altKey) {
-                 _dbgAdd('PICKER_SHORTCUT_TRIGGERED', { type: 'alt' });
                 const targetState = !row.classList.contains('selected');
                 body.querySelectorAll('.scp-picker-row').forEach(r => {
                     const ri = parseInt(r.dataset.idx);
@@ -166,7 +162,6 @@ export function renderPickerMessages() {
                     }
                 });
             } else if (e.shiftKey && _pickerLastIdx >= 0) {
-                _dbgAdd('PICKER_SHORTCUT_TRIGGERED', { type: 'shift' });
                 const lo = Math.min(_pickerLastIdx, curIdx);
                 const hi = Math.max(_pickerLastIdx, curIdx);
                 const targetState = !row.classList.contains('selected');
@@ -179,7 +174,6 @@ export function renderPickerMessages() {
                 });
             } else {
                 const sel = row.classList.toggle('selected');
-                _dbgAdd('PICKER_TOGGLE_SINGLE', { idx: curIdx, state: sel });
                 cb.classList.toggle('checked', sel);
                 _pickerLastIdx = curIdx;
             }

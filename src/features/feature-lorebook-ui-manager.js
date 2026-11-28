@@ -4,7 +4,6 @@
 import { EXT_DISPLAY, I, THEME_PRESETS, EMBEDDED_BOOK_KEY } from '../constants.js';
 import { state } from '../state.js';
 import { getSettings, saveSettings, getCurrentSession } from '../session.js';
-import { _dbgAdd } from '../utils/util-debug.js';
 import { escHtml, showCustomDialog, copyText } from '../utils/util-dom.js';
 import { fetchWorldInfoBook, saveWorldInfoBook, wiEntriesToArray, getDisplayName, getActiveLorebookNames, getEntryOverrideKey, buildLorebookContextBlock, wiCache, lastActiveEntries, bookNameEq, bookListHas, bookListRemove } from './feature-lorebook-engine.js';
 import { applyCustomTheme, bringWindowToFront } from '../ui/ui-window.js';
@@ -12,7 +11,6 @@ import { updateMsgCount } from '../ui/ui-chat.js';
 export async function openLorebookManager() {
     const overlay = document.getElementById('scp-lb-overlay');
     if (!overlay) return;
-    _dbgAdd('LB_UI_OPEN');
     applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default);
     overlay.style.display = 'flex';
     bringWindowToFront();
@@ -29,7 +27,6 @@ export async function openLorebookManager() {
 
 export function closeLorebookManager() {
     document.getElementById('scp-lb-overlay').style.display = 'none';
-    _dbgAdd('LB_UI_CLOSE');
 }
 
 export function _applyLBBookCheckState(item, name, s) {

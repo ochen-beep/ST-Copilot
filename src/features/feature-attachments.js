@@ -156,8 +156,6 @@ function _closeLightbox(overlay) {
 }
 
 export function _openImageLightbox(att) {
-    _dbgAdd('ATTACHMENT_LIGHTBOX_OPEN', { isImage: true });
-
     _lightboxScale = 1;
 
     const overlay = _createLightbox();
@@ -184,8 +182,6 @@ export function _openImageLightbox(att) {
 }
 
 export async function _openTextLightbox(att) {
-    _dbgAdd('ATTACHMENT_LIGHTBOX_OPEN', { isImage: false });
-
     const overlay = _createLightbox();
     const pre = document.createElement('pre');
     pre.className = 'scp-lightbox-text';

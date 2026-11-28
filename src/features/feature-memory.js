@@ -251,13 +251,11 @@ export function showMemoryToast(applied) {
     document.body.appendChild(toast);
     toast.style.cursor = 'pointer';
     toast.addEventListener('click', () => {
-        _dbgAdd('MEM_TOAST_DISMISS', { reason: 'click' });
         toast.remove();
     });
     setTimeout(() => {
         toast.style.animation = 'scp-toast-out 0.25s ease forwards';
         setTimeout(() => {
-            _dbgAdd('MEM_TOAST_DISMISS', { reason: 'timeout' });
             toast.remove();
         }, 260);
     }, 12000);
