@@ -19438,6 +19438,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
             let reasoning = null;
             let reasoningStartMs = null;
             let reasoningDone = false;
+            // Set from streamed SSE chunks; consumed by the post-try return below.
+            let customFinishReason = null;
 
             try {
                 const url = (settings.customUrl || 'http://localhost:5000/v1').replace(/\/+$/, '') + '/chat/completions';
@@ -19511,6 +19513,9 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                             if (l.startsWith('data: ')) {
                                 try {
                                     const data = JSON.parse(l.slice(6));
+                                    if (customFinishReason === null && typeof data?.choices?.[0]?.finish_reason === 'string') {
+                                        customFinishReason = data.choices[0].finish_reason;
+                                    }
                                     const ext = deepExtract(data);
                                     if (ext.t) text += ext.t;
                                     if (ext.r) {
@@ -19536,8 +19541,9 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                     text = ext.t || '';
                     reasoning = ext.r;
                     const prov = extractProviderToolCalls(data);
-                if (state.abortController === abort) state.abortController = null;
-                    return { text: cutFabricatedTail(text.trim()), reasoning, isMaxTokens: false, toolCalls: prov?.calls || null, rawToolCalls: prov?.raw || null };
+                    const fr = data?.choices?.[0]?.finish_reason;
+                    if (state.abortController === abort) state.abortController = null;
+                    return { text: cutFabricatedTail(text.trim()), reasoning, isMaxTokens: fr === 'length' || fr === 'max_tokens' || fr === 'stop_limit', toolCalls: prov?.calls || null, rawToolCalls: prov?.raw || null };
                 }
             } catch (e) {
                 if (state.abortController === abort) state.abortController = null;
@@ -19557,7 +19563,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
             }
 
             if (state.abortController === abort) state.abortController = null;
-            return { text: cutFabricatedTail(text.trim()), reasoning, isMaxTokens: false, toolCalls: null, rawToolCalls: null };
+            return { text: cutFabricatedTail(text.trim()), reasoning, isMaxTokens: customFinishReason === 'length' || customFinishReason === 'max_tokens' || customFinishReason === 'stop_limit', toolCalls: null, rawToolCalls: null };
         }
 
         const service = ctx.ConnectionManagerRequestService;
@@ -19779,7 +19785,12 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
             throw e;
         }
 
-        const finishReason = lastValue?.finish_reason || lastValue?.state?.finish_reason || lastValue?.stop_reason || lastValue?.choices?.[0]?.finish_reason;
+        // ST's StreamResponse never carries finish_reason (its state holds only
+        // reasoning/images/signature), so the lastValue reads below are dead on this
+        // transport. The fetch-patch SSE observer sees the raw wire — its tail is set
+        // during THIS call's stream and is the only live source here.
+        const finishReason = lastValue?.finish_reason || lastValue?.state?.finish_reason || lastValue?.stop_reason || lastValue?.choices?.[0]?.finish_reason
+            || getLastHttpTail()?.finishReason || null;
         const isMaxTokens = finishReason === 'length' || finishReason === 'max_tokens' || finishReason === 'stop_limit';
 
         if (state.abortController === abort) state.abortController = null;
@@ -20522,7 +20533,12 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                 return;
             }
 
-            const { text: rawFullText, reasoning: fullReasoning } = result;
+            const { text: rawFullText, reasoning: fullReasoning, isMaxTokens } = result;
+            // Parity with runContinue: a provider-side length cut must not look like a
+            // normal end — without the toast a truncated reply reads as a complete one.
+            if (isMaxTokens) {
+                toastr.warning('Генерация остановлена: достигнут лимит максимальных токенов ответа.', EXT_DISPLAY, { timeOut: 10000 });
+            }
             // Success with unfinished thinking (reasoning-only 'empty success'):
             // the reply effectively failed, the pill must not say done/running.
             // With text present the thinking effectively completed — flip the pill
