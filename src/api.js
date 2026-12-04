@@ -27,7 +27,7 @@ import { postProcessToolCalls, executeAskUser } from './features/feature-tools-u
 import { playCompletionSound } from './ui/ui-widgets.js';
 
 import { buildSystemContent, assembleMessages, estimateTokens, getMainChatSlice, _buildAiContextForHistoryMsg, formatPayloadAsText } from './api/prompt-builder.js';
-import { redactRequestBody, logOutgoingRequest, _patchFetchForGeneration, _unpatchFetchForGeneration, getLastHttpTail } from './api/request-inspector.js';
+import { redactRequestBody, logOutgoingRequest, _patchFetchForGeneration, _unpatchFetchForGeneration, getLastHttpTail, resetLastHttpTail } from './api/request-inspector.js';
 
 export { buildSystemContent, assembleMessages, estimateTokens, getMainChatSlice, _buildAiContextForHistoryMsg, formatPayloadAsText, _computeSystemPromptSignature } from './api/prompt-builder.js';
 export { redactRequestBody, logOutgoingRequest } from './api/request-inspector.js';
@@ -612,6 +612,7 @@ export function resolveModelName(settings) {
 export async function callGenerate(session, settings, pendingText, onChunk, nativeTools = false, genOpts = {}) {
     let stalled = false;
     let stallTimer = null;
+    resetLastHttpTail();
     // ponytail: resolveUseStream reads the DOM/toggle again — cheap, and the
     // alternative is threading a flag through every callGenerate caller.
     const willStream = resolveUseStream(settings, nativeTools).useStream;

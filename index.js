@@ -15095,6 +15095,14 @@ ${resultHtml}
         return _lastHttpObs;
     }
 
+    // Stale-tail guard: transports that bypass the fetch patch (direct custom
+    // connections) never replace _lastHttpObs, so GEN_DONE would read the previous
+    // generation's finishReason. callGenerate resets it at entry — every tail read
+    // then belongs to the latest initiated stream or is null.
+    function resetLastHttpTail() {
+        _lastHttpObs = null;
+    }
+
     // Response-level enrichment + SSE wrap. Returns a wrapped Response for generation
     // endpoints, or undefined to use the original response untouched.
     function _observeGenResponse(requestUrl, response, logEntry, signal) {
@@ -19827,6 +19835,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     async function callGenerate(session, settings, pendingText, onChunk, nativeTools = false, genOpts = {}) {
         let stalled = false;
         let stallTimer = null;
+        resetLastHttpTail();
         // ponytail: resolveUseStream reads the DOM/toggle again — cheap, and the
         // alternative is threading a flag through every callGenerate caller.
         const willStream = resolveUseStream(settings, nativeTools).useStream;

@@ -162,6 +162,14 @@ export function getLastHttpTail() {
     return _lastHttpObs;
 }
 
+// Stale-tail guard: transports that bypass the fetch patch (direct custom
+// connections) never replace _lastHttpObs, so GEN_DONE would read the previous
+// generation's finishReason. callGenerate resets it at entry — every tail read
+// then belongs to the latest initiated stream or is null.
+export function resetLastHttpTail() {
+    _lastHttpObs = null;
+}
+
 // Response-level enrichment + SSE wrap. Returns a wrapped Response for generation
 // endpoints, or undefined to use the original response untouched.
 export function _observeGenResponse(requestUrl, response, logEntry, signal) {

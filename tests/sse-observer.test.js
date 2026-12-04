@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { observeSseStream, getLastHttpTail, _observeGenResponse } from '../src/api/request-inspector.js';
+import { observeSseStream, getLastHttpTail, resetLastHttpTail, _observeGenResponse } from '../src/api/request-inspector.js';
 import { DBG_STATE } from '../src/state.js';
 
 // Collects the wrapped stream to its end; returns chunks and the thrown error
@@ -58,6 +58,14 @@ describe('observeSseStream', () => {
         expect(obs.durationMs).toBeGreaterThanOrEqual(0);
         expect(tailEvent().length).toBe(1);
         expect(getLastHttpTail()).toBe(obs);
+    });
+
+    it('resetLastHttpTail clears the aggregate (stale-read guard)', async () => {
+        const { stream } = observeSseStream(byteStream(['data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n']));
+        await drain(stream);
+        expect(getLastHttpTail()?.finishReason).toBe('stop');
+        resetLastHttpTail();
+        expect(getLastHttpTail()).toBe(null);
     });
 
     it('truncated stream (no [DONE]): seenDone=false — the provider-cut discriminator', async () => {
