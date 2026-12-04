@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { observeSseStream, getLastHttpTail } from '../src/api/request-inspector.js';
+import { observeSseStream, getLastHttpTail, _observeGenResponse } from '../src/api/request-inspector.js';
 import { DBG_STATE } from '../src/state.js';
 
 // Collects the wrapped stream to its end; returns chunks and the thrown error
@@ -124,5 +124,75 @@ describe('observeSseStream', () => {
         const { stream } = observeSseStream(byteStream([raw]));
         const { chunks } = await drain(stream);
         expect(new TextDecoder().decode(chunks[0])).toBe(raw);
+    });
+});
+
+describe('_observeGenResponse wrap guard', () => {
+    beforeEach(() => { DBG_STATE.log.length = 0; });
+
+    // The real ST backend sends NO Content-Type on streaming replies — the guard
+    // must wrap on ok+body alone, never gate on content-type.
+    function fakeResponse({ ok = true, status = 200, body } = {}) {
+        return {
+            ok,
+            status,
+            statusText: 'OK',
+            headers: new Headers(),
+            body: body ?? byteStream(['data: {"choices":[{"delta":{}}]}\n\n']),
+        };
+    }
+
+    it('wraps a successful generate response with no content-type and emits tail on close', async () => {
+        const wrapped = _observeGenResponse(
+            '/api/backends/chat-completions/generate',
+            fakeResponse(),
+            null,
+            null,
+        );
+        expect(wrapped).toBeInstanceOf(Response);
+        expect(wrapped.status).toBe(200);
+        const { chunks } = await drain(wrapped.body);
+        expect(chunks.length).toBe(1);
+        const tail = DBG_STATE.log.filter(e => e.type === 'GEN_HTTP_TAIL');
+        expect(tail.length).toBe(1);
+        expect(tail[0].payload.endReason).toBe('closed');
+    });
+
+    it('skips failed responses', () => {
+        const wrapped = _observeGenResponse(
+            '/api/backends/chat-completions/generate',
+            fakeResponse({ ok: false, status: 500 }),
+            null,
+            null,
+        );
+        expect(wrapped).toBeUndefined();
+    });
+
+    it('skips caption-image and non-generate URLs', () => {
+        expect(_observeGenResponse(
+            '/api/backends/chat-completions/caption-image',
+            fakeResponse(),
+            null,
+            null,
+        )).toBeUndefined();
+        expect(_observeGenResponse(
+            '/api/other/endpoint',
+            fakeResponse(),
+            null,
+            null,
+        )).toBeUndefined();
+    });
+
+    it('preserves status through the wrap and writes logEntry fields', () => {
+        const logEntry = {};
+        _observeGenResponse(
+            '/api/backends/chat-completions/generate',
+            fakeResponse({ status: 200 }),
+            logEntry,
+            null,
+        );
+        expect(logEntry.status).toBe(200);
+        expect(logEntry.contentType).toBe(null);
+        expect(logEntry.reqId).toBe(null);
     });
 });

@@ -15095,8 +15095,8 @@ ${resultHtml}
         return _lastHttpObs;
     }
 
-    // Response-level enrichment + SSE wrap. Returns a wrapped Response for streaming
-    // generate endpoints, or undefined to use the original response untouched.
+    // Response-level enrichment + SSE wrap. Returns a wrapped Response for generation
+    // endpoints, or undefined to use the original response untouched.
     function _observeGenResponse(requestUrl, response, logEntry, signal) {
         const contentType = response.headers?.get?.('content-type') || null;
         const reqId = response.headers?.get?.('x-request-id')
@@ -15120,9 +15120,11 @@ ${resultHtml}
         }
 
         if (!_GEN_STREAM_RE.test(requestUrl)) return undefined;
-        // Only live SSE streams are observed: non-streaming JSON replies end via
-        // request completion and carry no observable failure of their own.
-        if (!response.ok || !response.body || !contentType || !contentType.includes('text/event-stream')) return undefined;
+        // The ST backend does NOT set Content-Type on streaming replies (verified
+        // live: null) — content-type cannot discriminate SSE from JSON here. Wrap
+        // every successful generate response instead: the scan is a byte-pass
+        // through for JSON bodies and only streams produce a meaningful tail.
+        if (!response.ok || !response.body) return undefined;
 
         const wrapped = observeSseStream(response.body, { signal, run: state.lastGenRunToken ?? null });
         wrapped.obs.reqId = logEntry?.reqId ?? null;
