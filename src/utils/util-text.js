@@ -247,8 +247,11 @@ export function applySearchReplaceToField(fieldContent, searchText, replaceText)
 
     if (!srch.trim()) return fail('пустой якорь');
 
-    // Диапазонный якорь "start || end" / "start ... end": снести всё между
-    // однозначными началом и концом. Не сошёлся — падаем в общий поиск ниже.
+    // Range anchor "start || end" / "start ... end": replace everything between
+    // the unambiguous start and end. When it does not resolve, fall through to
+    // the general search below. A miss names the part that was not found —
+    // which half failed is the first thing every anchor investigation needs.
+    let rangeMiss = null;
     let sepIdx = srch.indexOf(' || ');
     let sepLen = 4;
     if (sepIdx === -1) { sepIdx = srch.indexOf('||'); sepLen = 2; }
@@ -261,14 +264,15 @@ export function applySearchReplaceToField(fieldContent, searchText, replaceText)
         if (startPart && endPart) {
             const s = _findUniqueRange(src, startPart);
             if (s?.ambiguous) return fail(`начало якоря «${startPart.slice(0, 60)}» встречается несколько раз — уточни его`);
-            if (s) {
-                const e = _findUniqueRange(src.slice(s.end), endPart);
-                if (e?.ambiguous) return fail(`конец якоря «${endPart.slice(0, 60)}» встречается несколько раз — уточни его`);
-                if (e) {
-                    const absEnd = s.end + e.end;
-                    return { result: src.slice(0, s.start) + repl + src.slice(absEnd), matched: true };
-                }
+            const e = s ? _findUniqueRange(src.slice(s.end), endPart) : null;
+            if (e?.ambiguous) return fail(`конец якоря «${endPart.slice(0, 60)}» встречается несколько раз — уточни его`);
+            if (s && e) {
+                const absEnd = s.end + e.end;
+                return { result: src.slice(0, s.start) + repl + src.slice(absEnd), matched: true };
             }
+            rangeMiss = !s
+                ? `начало диапазонного якоря не найдено: «${startPart.slice(0, 60)}» — процитируй начало фрагмента дословно`
+                : `конец диапазонного якоря не найден после начала: «${endPart.slice(0, 60)}» — конец должен идти в тексте позже начала`;
         }
     }
 
@@ -280,7 +284,7 @@ export function applySearchReplaceToField(fieldContent, searchText, replaceText)
     }
     if (m) return { result: src.slice(0, m.start) + repl + src.slice(m.end), matched: true };
 
-    return fail('якорь не найден — запроси точный текст поля инструментом чтения и процитируй его дословно');
+    return fail(rangeMiss || 'якорь не найден — запроси точный текст поля инструментом чтения и процитируй его дословно');
 }
 
 // Замена ВСЕХ вхождений якоря (режим patch.all): для «переименуй таверну везде».

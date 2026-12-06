@@ -137,6 +137,18 @@ describe('applySearchReplaceToField', () => {
     expect(r.reason).toBeTruthy();
   });
 
+  it('промах диапазонного якоря называет пропавшую часть: начало', () => {
+    const r = applySearchReplaceToField('The castle gate stands.', 'Tower || gate', '[X]');
+    expect(r.matched).toBe(false);
+    expect(r.reason).toContain('начало диапазонного якоря не найдено');
+  });
+
+  it('промах диапазонного якоря называет пропавшую часть: конец', () => {
+    const r = applySearchReplaceToField('The ancient castle was built.', 'The ancient castle || tower', '[X]');
+    expect(r.matched).toBe(false);
+    expect(r.reason).toContain('конец диапазонного якоря не найден');
+  });
+
   it('неоднозначный якорь (два вхождения) — отказ с причиной', () => {
     const r = applySearchReplaceToField(
       'The castle gate. The castle tower.',
