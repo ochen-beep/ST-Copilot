@@ -333,6 +333,27 @@ export function setupSettingsPanelListeners() {
             toastr.error(`Не удалось очистить сессии: ${e.message}`, EXT_DISPLAY);
         }
     });
+    // Deterministic, no model involved: the same action from both panels.
+    const trimSwipes = async (source) => {
+        const { planSwipeTrim, applySwipeTrim, isStGenerating } = await import('../features/feature-chatedit-engine.js');
+        if (isStGenerating()) { toastr.info('Дождитесь окончания генерации в чате.', EXT_DISPLAY); return; }
+        const plan = planSwipeTrim(SillyTavern.getContext().chat);
+        if (!plan.removed) { toastr.info('Лишних свайпов в этом чате нет.', EXT_DISPLAY); return; }
+        const forms = (n, one, few, many) => ({ one, few, many })[new Intl.PluralRules('ru').select(n)];
+        const summary = `${plan.removed} ${forms(plan.removed, 'свайп', 'свайпа', 'свайпов')} в ${plan.messageIds.length} ${forms(plan.messageIds.length, 'сообщении', 'сообщениях', 'сообщениях')}`;
+        const ok = await showCustomDialog({ type: 'confirm', title: 'Удалить лишние свайпы', message: `Будет удалено: ${summary}. В каждом сообщении останется выбранный свайп. Это действие нельзя отменить.`, delayConfirm: 3 });
+        if (!ok) return;
+        try {
+            await applySwipeTrim();
+            _dbgAdd('SWIPES_TRIMMED', { source, removed: plan.removed, messages: plan.messageIds.length });
+            toastr.success(`Удалено: ${summary}.`, EXT_DISPLAY);
+        } catch (e) {
+            _dbgAdd('SWIPES_TRIM_FAILED', { source, error: e?.message || String(e) });
+            toastr.error(`Не удалось удалить свайпы: ${e.message}`, EXT_DISPLAY);
+        }
+    };
+    document.getElementById('scp-sp-trim-swipes')?.addEventListener('click', () => trimSwipes('settings-overlay'));
+    document.getElementById('scp-trim-swipes')?.addEventListener('click', () => trimSwipes('st-drawer'));
     document.getElementById('scp-sp-reset-all-overrides')?.addEventListener('click', async () => {
         if (!hasSessionOverrides()) { toastr.info('Нет активных переопределений сессии.', EXT_DISPLAY); return; }
         const ok = await showCustomDialog({ type: 'confirm', title: 'Сбросить переопределения сессии', message: 'Очистить все переопределения сессии для этой сессии?' }); if (!ok) return;

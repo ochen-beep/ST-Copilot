@@ -22,7 +22,8 @@ var STCopilot = (function (exports) {
                 '<strong>Прокрутка и сенсорные экраны</strong> — Лента не перетаскивается вниз, пока вы читаете выше по чату. Исправлены выделение текста долгим нажатием и просмотр вложений на телефоне.',
                 '<strong>Сводка при нулевой глубине</strong> — Сжатая память Summaryception попадает в контекст и при нулевой глубине истории чата.',
                 '<strong>Журнал отладки</strong> — Ключевые события переживают перезагрузку страницы. В журнал попадают параметры запросов, ответы провайдера и исходы применения правок, поэтому отчёты об ошибках стали информативнее.',
-                '<strong>Мелкие исправления</strong> — Индикатор рассуждений корректно завершается при остановке или ошибке провайдера, код с дефисом в названии языка подсвечивается правильно, пустое продолжение ответа сопровождается предупреждением, повторные вызовы одного инструмента в рамках генерации пропускаются.'
+                '<strong>Мелкие исправления</strong> — Индикатор рассуждений корректно завершается при остановке или ошибке провайдера, код с дефисом в названии языка подсвечивается правильно, пустое продолжение ответа сопровождается предупреждением, повторные вызовы одного инструмента в рамках генерации пропускаются.',
+                '<strong>Удаление лишних свайпов</strong> — Кнопка в настройках одним нажатием оставляет в каждом сообщении только выбранный свайп. Перед удалением показывается, сколько свайпов и в каких сообщениях будет затронуто. Работает без обращения к ИИ.'
             ],
         },
         {
@@ -1238,6 +1239,8 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
         'PRESET_APPLIED',
         'PRESET_APPLY_FAILED',
         'PRESET_REJECTED',
+        'SWIPES_TRIMMED',
+        'SWIPES_TRIM_FAILED',
         'SESSION_SWITCHED',
         'SESSION_DELETED',
         'SESSION_RENAMED',
@@ -9315,6 +9318,52 @@ ${scopeHtml}
         return successLog;
     }
 
+    // Unused swipes are dead weight: only the active one is ever sent to the model
+    // or shown. Hidden AI messages keep their swipes too, so they are trimmed as
+    // well; user messages never carry swipes.
+    function planSwipeTrim(chat) {
+        let removed = 0;
+        const messageIds = [];
+        for (let i = 0; i < (chat?.length || 0); i++) {
+            const m = chat[i];
+            if (m.is_user || !Array.isArray(m.swipes) || m.swipes.length <= 1) continue;
+            removed += m.swipes.length - 1;
+            messageIds.push(i);
+        }
+        return { removed, messageIds };
+    }
+
+    // ST shows its stop button for exactly as long as its own generation writes
+    // into the chat. A GENERATION_STARTED/ENDED pair is not usable instead: the
+    // flag stays stuck on a fresh page load.
+    function isStGenerating() {
+        const stop = document.getElementById('mes_stop');
+        return !!stop && getComputedStyle(stop).display !== 'none';
+    }
+
+    // Direct array edit: ST has no bulk primitive, and its single-swipe delete
+    // animates and saves once per swipe. swipe_info / swipe_extra are parallel to
+    // swipes and must shrink with it, or the kept swipe inherits a stranger's data.
+    async function applySwipeTrim() {
+        const ctx = SillyTavern.getContext();
+        const plan = planSwipeTrim(ctx.chat);
+        if (!plan.removed) return plan;
+        for (const i of plan.messageIds) {
+            const m = ctx.chat[i];
+            const keep = Math.min(Math.max(Number(m.swipe_id) || 0, 0), m.swipes.length - 1);
+            m.swipes = [m.swipes[keep]];
+            for (const key of ['swipe_info', 'swipe_extra']) {
+                if (Array.isArray(m[key])) m[key] = [m[key][keep] ?? {}];
+            }
+            m.swipe_id = 0;
+            m.mes = m.swipes[0];
+        }
+        if (ctx.chatMetadata) ctx.chatMetadata.tainted = true;
+        await _persistChat(ctx);
+        setTimeout(() => _refreshSTChatDOM(ctx), 100);
+        return plan;
+    }
+
     var featureChateditEngine = /*#__PURE__*/Object.freeze({
         __proto__: null,
         _refreshSTChatDOM: _refreshSTChatDOM,
@@ -9323,11 +9372,14 @@ ${scopeHtml}
         _saveChatAfterDelete: _saveChatAfterDelete,
         _saveChatMessage: _saveChatMessage,
         applyChatChanges: applyChatChanges,
+        applySwipeTrim: applySwipeTrim,
         buildChatEditAIInstructions: buildChatEditAIInstructions,
+        isStGenerating: isStGenerating,
         logChatEditHistory: logChatEditHistory$1,
         msgDateFor: msgDateFor,
         msgDateMatches: msgDateMatches,
         parseChatChangesFromText: parseChatChangesFromText,
+        planSwipeTrim: planSwipeTrim,
         reconstructChatChangesBlock: reconstructChatChangesBlock,
         stripChatChangesBlock: stripChatChangesBlock
     });
@@ -12429,6 +12481,27 @@ ${scopeHtml}
                 toastr.error(`Не удалось очистить сессии: ${e.message}`, EXT_DISPLAY);
             }
         });
+        // Deterministic, no model involved: the same action from both panels.
+        const trimSwipes = async (source) => {
+            const { planSwipeTrim, applySwipeTrim, isStGenerating } = await Promise.resolve().then(function () { return featureChateditEngine; });
+            if (isStGenerating()) { toastr.info('Дождитесь окончания генерации в чате.', EXT_DISPLAY); return; }
+            const plan = planSwipeTrim(SillyTavern.getContext().chat);
+            if (!plan.removed) { toastr.info('Лишних свайпов в этом чате нет.', EXT_DISPLAY); return; }
+            const forms = (n, one, few, many) => ({ one, few, many })[new Intl.PluralRules('ru').select(n)];
+            const summary = `${plan.removed} ${forms(plan.removed, 'свайп', 'свайпа', 'свайпов')} в ${plan.messageIds.length} ${forms(plan.messageIds.length, 'сообщении', 'сообщениях', 'сообщениях')}`;
+            const ok = await showCustomDialog({ type: 'confirm', title: 'Удалить лишние свайпы', message: `Будет удалено: ${summary}. В каждом сообщении останется выбранный свайп. Это действие нельзя отменить.`, delayConfirm: 3 });
+            if (!ok) return;
+            try {
+                await applySwipeTrim();
+                _dbgAdd('SWIPES_TRIMMED', { source, removed: plan.removed, messages: plan.messageIds.length });
+                toastr.success(`Удалено: ${summary}.`, EXT_DISPLAY);
+            } catch (e) {
+                _dbgAdd('SWIPES_TRIM_FAILED', { source, error: e?.message || String(e) });
+                toastr.error(`Не удалось удалить свайпы: ${e.message}`, EXT_DISPLAY);
+            }
+        };
+        document.getElementById('scp-sp-trim-swipes')?.addEventListener('click', () => trimSwipes('settings-overlay'));
+        document.getElementById('scp-trim-swipes')?.addEventListener('click', () => trimSwipes('st-drawer'));
         document.getElementById('scp-sp-reset-all-overrides')?.addEventListener('click', async () => {
             if (!hasSessionOverrides()) { toastr.info('Нет активных переопределений сессии.', EXT_DISPLAY); return; }
             const ok = await showCustomDialog({ type: 'confirm', title: 'Сбросить переопределения сессии', message: 'Очистить все переопределения сессии для этой сессии?' }); if (!ok) return;

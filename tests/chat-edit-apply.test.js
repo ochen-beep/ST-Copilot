@@ -2,7 +2,7 @@
 // изменений — несовпавший якорь не должен попадать в «применённые».
 import { describe, it, expect, beforeEach } from 'vitest';
 
-import { applyChatChanges } from '../src/features/feature-chatedit-engine.js';
+import { applyChatChanges, planSwipeTrim, applySwipeTrim, isStGenerating } from '../src/features/feature-chatedit-engine.js';
 
 describe('applyChatChanges возвращает только применённые изменения', () => {
     beforeEach(() => {
@@ -334,5 +334,57 @@ describe('applyChatChanges: fabricated msg_dates + anchor fallback (msg_indices)
         const applied = await applyChatChanges([change]);
         expect(applied).toEqual([]);
         expect(SillyTavern.getContext().chat).toHaveLength(3);
+    });
+});
+
+describe('planSwipeTrim / applySwipeTrim', () => {
+    const makeChat = () => [
+        // Active swipe is #1 of three: it must survive with its own metadata.
+        { mes: 'b', is_user: false, swipe_id: 1, swipes: ['a', 'b', 'c'], swipe_info: [{ gen: 'a' }, { gen: 'b' }, { gen: 'c' }], swipe_extra: [{ x: 1 }, { x: 2 }, { x: 3 }] },
+        { mes: 'single', is_user: false, swipe_id: 0, swipes: ['single'] },
+        // Hidden by /hide: still an AI message that carries swipes.
+        { mes: 'h2', is_user: false, is_system: true, swipe_id: 1, swipes: ['h1', 'h2'] },
+        { mes: 'user', is_user: true, swipes: ['u1', 'u2'] },
+    ];
+
+    it('counts only multi-swipe AI messages, hidden ones included', () => {
+        expect(planSwipeTrim(makeChat())).toEqual({ removed: 3, messageIds: [0, 2] });
+    });
+
+    it('keeps the active swipe with its own parallel metadata and saves once', async () => {
+        const ctx = SillyTavern.getContext();
+        ctx.chat = makeChat();
+        let saves = 0;
+        ctx.saveChat = async () => { saves++; };
+        const plan = await applySwipeTrim();
+        expect(plan).toEqual({ removed: 3, messageIds: [0, 2] });
+        expect(ctx.chat[0]).toMatchObject({ mes: 'b', swipe_id: 0, swipes: ['b'], swipe_info: [{ gen: 'b' }], swipe_extra: [{ x: 2 }] });
+        expect(ctx.chat[2]).toMatchObject({ mes: 'h2', swipe_id: 0, swipes: ['h2'] });
+        expect(ctx.chat[1]).toEqual(makeChat()[1]);
+        expect(ctx.chat[3]).toEqual(makeChat()[3]);
+        expect(saves).toBe(1);
+    });
+
+    it('nothing to trim leaves the chat untouched and unsaved', async () => {
+        const ctx = SillyTavern.getContext();
+        ctx.chat = [{ mes: 'x', is_user: false, swipes: ['x'] }];
+        let saves = 0;
+        ctx.saveChat = async () => { saves++; };
+        expect(await applySwipeTrim()).toEqual({ removed: 0, messageIds: [] });
+        expect(ctx.chat).toEqual([{ mes: 'x', is_user: false, swipes: ['x'] }]);
+        expect(saves).toBe(0);
+    });
+
+    it('generation is detected by the stop button, never by a sticky flag', () => {
+        document.getElementById('mes_stop')?.remove();
+        expect(isStGenerating()).toBe(false);
+        const stop = document.createElement('div');
+        stop.id = 'mes_stop';
+        stop.style.display = 'none';
+        document.body.appendChild(stop);
+        expect(isStGenerating()).toBe(false);
+        stop.style.display = 'block';
+        expect(isStGenerating()).toBe(true);
+        stop.remove();
     });
 });

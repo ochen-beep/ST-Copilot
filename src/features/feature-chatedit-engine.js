@@ -507,3 +507,49 @@ export async function applyChatChanges(changes, afterMsgId = null) {
     // чтобы не помечать «применено» правки, у которых не совпал якорь.
     return successLog;
 }
+
+// Unused swipes are dead weight: only the active one is ever sent to the model
+// or shown. Hidden AI messages keep their swipes too, so they are trimmed as
+// well; user messages never carry swipes.
+export function planSwipeTrim(chat) {
+    let removed = 0;
+    const messageIds = [];
+    for (let i = 0; i < (chat?.length || 0); i++) {
+        const m = chat[i];
+        if (m.is_user || !Array.isArray(m.swipes) || m.swipes.length <= 1) continue;
+        removed += m.swipes.length - 1;
+        messageIds.push(i);
+    }
+    return { removed, messageIds };
+}
+
+// ST shows its stop button for exactly as long as its own generation writes
+// into the chat. A GENERATION_STARTED/ENDED pair is not usable instead: the
+// flag stays stuck on a fresh page load.
+export function isStGenerating() {
+    const stop = document.getElementById('mes_stop');
+    return !!stop && getComputedStyle(stop).display !== 'none';
+}
+
+// Direct array edit: ST has no bulk primitive, and its single-swipe delete
+// animates and saves once per swipe. swipe_info / swipe_extra are parallel to
+// swipes and must shrink with it, or the kept swipe inherits a stranger's data.
+export async function applySwipeTrim() {
+    const ctx = SillyTavern.getContext();
+    const plan = planSwipeTrim(ctx.chat);
+    if (!plan.removed) return plan;
+    for (const i of plan.messageIds) {
+        const m = ctx.chat[i];
+        const keep = Math.min(Math.max(Number(m.swipe_id) || 0, 0), m.swipes.length - 1);
+        m.swipes = [m.swipes[keep]];
+        for (const key of ['swipe_info', 'swipe_extra']) {
+            if (Array.isArray(m[key])) m[key] = [m[key][keep] ?? {}];
+        }
+        m.swipe_id = 0;
+        m.mes = m.swipes[0];
+    }
+    if (ctx.chatMetadata) ctx.chatMetadata.tainted = true;
+    await _persistChat(ctx);
+    setTimeout(() => _refreshSTChatDOM(ctx), 100);
+    return plan;
+}
