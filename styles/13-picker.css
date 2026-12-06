@@ -439,6 +439,13 @@ details.scp-hist-details[open] .scp-hist-summary::before { transform: rotate(90d
 .scp-cl-notes li { margin: 4px 0; }
 .scp-cl-notes strong { color: var(--scp-accent); font-weight: 600; }
 .scp-cl-history { padding: 8px; }
+.scp-cl-fork-divider {
+    margin: 10px 0 5px;
+    font-size: 11px;
+    font-weight: 600;
+    text-align: center;
+    color: var(--scp-accent);
+}
 .scp-cl-entry {
     border: 1px solid rgba(255,255,255,0.06);
     border-radius: 8px;

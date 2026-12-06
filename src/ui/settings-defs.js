@@ -2,7 +2,7 @@
 // and settings-overlay elements, charEdit field defs, the override-element map
 // and the derived profile key list. Split out of ui-settings.js (now a
 // re-export facade); engine/sync/profiles/panel live in sibling submodules.
-import { THEME_PRESETS, DEFAULT_SYSTEM_PROMPT, DEFAULT_CHAR_EDIT_DIRECTIVE, DEFAULT_LB_MANAGE_PROMPT, DEFAULT_CHAT_EDIT_DIRECTIVE, DEFAULT_MEMORY_PROMPT } from '../constants.js';
+import { THEME_PRESETS, DEFAULT_SYSTEM_PROMPT, DEFAULT_CHAR_EDIT_DIRECTIVE, DEFAULT_LB_MANAGE_PROMPT, DEFAULT_CHAT_EDIT_DIRECTIVE, DEFAULT_MEMORY_PROMPT, DEFAULT_PRESET_EDIT_DIRECTIVE } from '../constants.js';
 import { state } from '../state.js';
 import { getSettings } from '../session.js';
 import { _applyConnectionSourceVisibility } from './settings-core.js';
@@ -118,6 +118,9 @@ export const _SETTINGS_DEF = [
 
     // ── Preset Edit ───────────────────────────────────────────────────────────
     { key: 'presetEditAIEnabled', stId: 'scp-preset-edit-enabled-st', spId: 'scp-sp-preset-edit-enabled', type: 'checkbox', updCtx: true, profileKey: true },
+    { key: 'presetEditPrompt', stId: 'scp-preset-edit-prompt-st', spId: 'scp-sp-preset-edit-prompt', type: 'textarea', updCtx: true, profileKey: true,
+      fromSetting: s => s.presetEditPrompt || DEFAULT_PRESET_EDIT_DIRECTIVE.trim(),
+      toVal: v => v.trim() === DEFAULT_PRESET_EDIT_DIRECTIVE.trim() ? '' : v },
 
     // ── Memory ────────────────────────────────────────────────────────────────
     { key: 'memoryEnabled',      stId: 'scp-memory-enabled', spId: 'scp-sp-memory-enabled', type: 'checkbox', updCtx: true },
@@ -163,6 +166,7 @@ export const _OV_EL_MAP = {
     lorebookAIManageEnabled: ['scp-sp-ov-lb-ai-enabled'], lorebookManagePrompt: ['scp-sp-ov-lb-manage-prompt'],
     lorebookAutoKeyword: ['scp-sp-ov-lb-auto-kw'], chatEditAIEnabled: ['scp-sp-ov-chat-edit-enabled'],
     chatEditPrompt: ['scp-sp-ov-chat-edit-prompt'],
+    presetEditAIEnabled: ['scp-sp-ov-preset-edit-enabled'], presetEditPrompt: ['scp-sp-ov-preset-edit-prompt'],
     charField_tags: ['scp-sp-ov-ce-tags'],                 charField_description: ['scp-sp-ov-ce-description'],
     charField_personality: ['scp-sp-ov-ce-personality'],   charField_scenario: ['scp-sp-ov-ce-scenario'],
     charField_first_mes: ['scp-sp-ov-ce-first-mes'],       charField_mes_example: ['scp-sp-ov-ce-mes-example'],

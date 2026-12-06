@@ -4,7 +4,27 @@ var STCopilot = (function (exports) {
     // Changelog data (displayed by the changelog modal in ui-widgets).
     // Pure data: kept out of constants.js to stop it drifting past the size cap.
         // ─── Changelog Data ──────────────────────────────────────────────────────────
+    // Versions from this one on are the fork's own; everything below is upstream history.
+    const FORK_SINCE_VERSION = '2.10.0';
+
     const CHANGELOG = [
+        {
+            version: '2.11.0',
+            date: '12/6/2026',
+            announce: true,
+            notes: [
+                '<strong>ИИ-редактирование пресета</strong> — По вашей просьбе Copilot предлагает правки активного пресета Chat Completion: новый вариант блока, его настройки или включение и выключение блоков. Правка показывается карточкой и применяется только после подтверждения; перед правкой на месте создаётся резервная копия пресета. По умолчанию выключено, промпт для ИИ редактируется в настройках.',
+                '<strong>Устойчивая генерация с инструментами</strong> — Ответ, обрезанный посреди вызова инструмента, возобновляется и доводится до финального ответа. При исчерпании лимита инструментов модель обязана завершить ответ без них. Если отправка не удалась, введённый текст сохраняется в поле ввода.',
+                '<strong>Поиск</strong> — Добавлен провайдер Exa. Если у провайдера нет ключа, исчерпан лимит или он недоступен, запрос уходит к запасным. Поиск по чату умеет искать по полному тексту сообщений, а ИИ может читать сообщения из середины чата.',
+                '<strong>Лорбук</strong> — Инструменты ИИ видят только те лорбуки и записи, которые не исключены и не отключены, и читают записи целиком. Собственные промпты для ИИ всегда получают описание формата ответа, поэтому предложенные правки остаются применимыми.',
+                '<strong>Редактирование сообщений</strong> — Предложенные ИИ правки применяются только к тем сообщениям, для которых они составлены. Если чат изменился, правка пропускается, а не попадает в другое сообщение.',
+                '<strong>Компактная лента</strong> — Длинные цепочки инструментов и блоки рассуждений сворачиваются в аккордеоны. Результаты поиска и ошибки инструментов показываются в карточках понятным текстом вместо сырых данных. Лента быстрее работает в длинных чатах.',
+                '<strong>Прокрутка и сенсорные экраны</strong> — Лента не перетаскивается вниз, пока вы читаете выше по чату. Исправлены выделение текста долгим нажатием и просмотр вложений на телефоне.',
+                '<strong>Сводка при нулевой глубине</strong> — Сжатая память Summaryception попадает в контекст и при нулевой глубине истории чата.',
+                '<strong>Журнал отладки</strong> — Ключевые события переживают перезагрузку страницы. В журнал попадают параметры запросов, ответы провайдера и исходы применения правок, поэтому отчёты об ошибках стали информативнее.',
+                '<strong>Мелкие исправления</strong> — Индикатор рассуждений корректно завершается при остановке или ошибке провайдера, код с дефисом в названии языка подсвечивается правильно, пустое продолжение ответа сопровождается предупреждением, повторные вызовы одного инструмента в рамках генерации пропускаются.'
+            ],
+        },
         {
             version: '2.10.1',
             date: '11/10/2026',
@@ -1214,6 +1234,9 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
         'LB_APPLY_DONE',
         'CHAR_APPLY_DONE',
         'CHATEDIT_APPLIED',
+        'PRESET_APPLIED',
+        'PRESET_APPLY_FAILED',
+        'PRESET_REJECTED',
         'SESSION_SWITCHED',
         'SESSION_DELETED',
         'SESSION_RENAMED',
@@ -1665,6 +1688,7 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
         chatEditAIEnabled: true,
         chatEditPrompt: '',
         presetEditAIEnabled: false,
+        presetEditPrompt: '',
         toolsEnabled_get_preset_info: true,
         lorebookExcludedBooks: [],
         pickerPreviewLines: 1,
@@ -10003,9 +10027,12 @@ ${scopeHtml}
 
     function buildPresetEditAIInstructions(settings) {
         if (!settings.presetEditAIEnabled) return '';
-        const base = (settings.presetEditPrompt || DEFAULT_PRESET_EDIT_DIRECTIVE.trim())
-            .replace('{{preset_edit_format}}', PRESET_EDIT_FORMAT_BLOCK);
-        return `<preset_editing>\n${base}\n</preset_editing>`;
+        let base = settings.presetEditPrompt || DEFAULT_PRESET_EDIT_DIRECTIVE.trim();
+        // Contract guarantee (same as the lorebook/tools prompts): a custom
+        // directive without the output placeholder never shows the model the block
+        // format, so proposals come back malformed and unappliable.
+        if (!base.includes('{{preset_edit_format}}')) base += '\n\n{{preset_edit_format}}';
+        return `<preset_editing>\n${base.replace('{{preset_edit_format}}', PRESET_EDIT_FORMAT_BLOCK)}\n</preset_editing>`;
     }
 
     function parsePresetChangesFromText(text) {
@@ -10202,7 +10229,6 @@ ${scopeHtml}
             const mainSync = [...applied].reverse().find(a => a.mainContent !== undefined);
             if (mainSync) oai.system_prompt = mainSync.mainContent;
             await _saveCurrentPreset(oai);
-            _dbgAdd('PRESET_APPLIED', { applied: applied.length, skipped: skipped.length, snapshot: snapshotName || undefined });
             // Re-render the prompt manager straight from the mutated oai_settings.
             // Do NOT trigger the preset dropdown's change event here: it reloads
             // oai_settings from ST's per-preset cache, which the native button's
@@ -10211,8 +10237,20 @@ ${scopeHtml}
             try {
                 const mod = await import('/scripts/openai.js');
                 mod.promptManager?.render?.();
-            } catch (_) { /* PM unavailable — settings UI just stays stale */ }
+            } catch (e) {
+                // Silently stale prompt manager reads as "nothing was applied".
+                _dbgAdd('PRESET_PM_RENDER_FAILED', { error: e.message });
+            }
         }
+        // Logged on every error-free return, all-skipped included: a zero-applied
+        // apply must stay distinguishable from an apply that never ran. Names and
+        // identifiers only — block contents are RP data and never enter the log.
+        _dbgAdd('PRESET_APPLIED', {
+            preset: oai.preset_settings_openai,
+            ops: applied.map(a => `${a.action}:${a.target}${a.fields ? `[${a.fields.join(',')}]` : ''}`),
+            skipped: skipped.map(s => `${s.action}:${s.target} (${s.reason})`),
+            snapshot: snapshotName || undefined,
+        });
         return { applied, skipped, snapshotName };
     }
 
@@ -11417,12 +11455,14 @@ ${scopeHtml}
         ovi('scp-sp-ov-max-tokens', 'maxTokens'); ovi('scp-sp-ov-history-limit', 'localHistoryLimit');
         ovi('scp-sp-ov-reasoning-trim', 'reasoningTrimStrings'); ovi('scp-sp-ov-sysprompt', 'systemPrompt');
         ovi('scp-sp-ov-char-edit-prompt', 'charEditPrompt'); ovi('scp-sp-ov-lb-manage-prompt', 'lorebookManagePrompt'); ovi('scp-sp-ov-chat-edit-prompt', 'chatEditPrompt');
+        ovi('scp-sp-ov-preset-edit-prompt', 'presetEditPrompt');
 
         gC('scp-sp-ov-include-sysprompt', eff.includeSystemPrompt); gC('scp-sp-ov-include-persona', eff.includeUserPersonality);
         gC('scp-sp-ov-include-alt-swipes', eff.includeAlternateSwipes); gC('scp-sp-ov-apply-regex', eff.applyRegexToContext);
         gC('scp-sp-ov-char-edit-enabled',  'charEditAIEnabled'        in ov ? ov.charEditAIEnabled        : s.charEditAIEnabled);
         gC('scp-sp-ov-lb-ai-enabled',      'lorebookAIManageEnabled'  in ov ? ov.lorebookAIManageEnabled  : s.lorebookAIManageEnabled);
         gC('scp-sp-ov-chat-edit-enabled',  'chatEditAIEnabled'        in ov ? ov.chatEditAIEnabled        : s.chatEditAIEnabled);
+        gC('scp-sp-ov-preset-edit-enabled','presetEditAIEnabled'      in ov ? ov.presetEditAIEnabled      : s.presetEditAIEnabled);
         gC('scp-sp-ov-lb-auto-kw',         'lorebookAutoKeyword'      in ov ? ov.lorebookAutoKeyword      : s.lorebookAutoKeyword);
 
         const ovStreamVal = eff.forceStreaming === true ? 'on' : (eff.forceStreaming === false ? 'auto' : (eff.forceStreaming || 'auto'));
@@ -11583,6 +11623,9 @@ ${scopeHtml}
 
         // ── Preset Edit ───────────────────────────────────────────────────────────
         { key: 'presetEditAIEnabled', stId: 'scp-preset-edit-enabled-st', spId: 'scp-sp-preset-edit-enabled', type: 'checkbox', updCtx: true, profileKey: true },
+        { key: 'presetEditPrompt', stId: 'scp-preset-edit-prompt-st', spId: 'scp-sp-preset-edit-prompt', type: 'textarea', updCtx: true, profileKey: true,
+          fromSetting: s => s.presetEditPrompt || DEFAULT_PRESET_EDIT_DIRECTIVE.trim(),
+          toVal: v => v.trim() === DEFAULT_PRESET_EDIT_DIRECTIVE.trim() ? '' : v },
 
         // ── Memory ────────────────────────────────────────────────────────────────
         { key: 'memoryEnabled',      stId: 'scp-memory-enabled', spId: 'scp-sp-memory-enabled', type: 'checkbox', updCtx: true },
@@ -11628,6 +11671,7 @@ ${scopeHtml}
         lorebookAIManageEnabled: ['scp-sp-ov-lb-ai-enabled'], lorebookManagePrompt: ['scp-sp-ov-lb-manage-prompt'],
         lorebookAutoKeyword: ['scp-sp-ov-lb-auto-kw'], chatEditAIEnabled: ['scp-sp-ov-chat-edit-enabled'],
         chatEditPrompt: ['scp-sp-ov-chat-edit-prompt'],
+        presetEditAIEnabled: ['scp-sp-ov-preset-edit-enabled'], presetEditPrompt: ['scp-sp-ov-preset-edit-prompt'],
         charField_tags: ['scp-sp-ov-ce-tags'],                 charField_description: ['scp-sp-ov-ce-description'],
         charField_personality: ['scp-sp-ov-ce-personality'],   charField_scenario: ['scp-sp-ov-ce-scenario'],
         charField_first_mes: ['scp-sp-ov-ce-first-mes'],       charField_mes_example: ['scp-sp-ov-ce-mes-example'],
@@ -12026,6 +12070,7 @@ ${scopeHtml}
             mkPresetMgr('scp-sp-ov-char-preset-manager',     'scp-sp-ov-char-edit-prompt', 'charEditPromptPresets');
             mkPresetMgr('scp-sp-ov-lb-preset-manager',       'scp-sp-ov-lb-manage-prompt', 'lbEditPromptPresets');
             mkPresetMgr('scp-sp-ov-chat-preset-manager',     'scp-sp-ov-chat-edit-prompt', 'chatEditPromptPresets');
+            mkPresetMgr('scp-sp-ov-preset-preset-manager',   'scp-sp-ov-preset-edit-prompt', 'presetEditPromptPresets');
         }).catch(() => {});
         Promise.resolve().then(function () { return featureCharacterUi; }).then(m => m.refreshAltGreetingsPickers());
         overlay.style.display = 'flex'; updateSessionOverrideIndicator();
@@ -12289,6 +12334,12 @@ ${scopeHtml}
             ['scp-sp-chat-edit-prompt', 'scp-chat-edit-prompt-st'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_CHAT_EDIT_DIRECTIVE.trim(); });
             Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession())); toastr.success('Промпт редактирования чата сброшен.', EXT_DISPLAY);
         });
+        document.getElementById('scp-sp-reset-preset-edit-prompt')?.addEventListener('click', async () => {
+            const ok = await showCustomDialog({ type: 'confirm', title: 'Сбросить промпт редактирования пресета', message: 'Сбросить к значению по умолчанию?' }); if (!ok) return;
+            getSettings().presetEditPrompt = ''; saveSettings$1(); _markDirty('config');
+            ['scp-sp-preset-edit-prompt', 'scp-preset-edit-prompt-st'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_PRESET_EDIT_DIRECTIVE.trim(); });
+            Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession())); toastr.success('Промпт редактирования пресета сброшен.', EXT_DISPLAY);
+        });
         document.getElementById('scp-sp-reset-memory-prompt')?.addEventListener('click', async () => {
             const ok = await showCustomDialog({ type: 'confirm', title: 'Сбросить промпт', message: 'Сбросить промпт памяти к значению по умолчанию?' }); if (!ok) return;
             getSettings().memoryManagePrompt = DEFAULT_MEMORY_PROMPT; saveSettings$1();
@@ -12358,6 +12409,7 @@ ${scopeHtml}
         bindOv('scp-sp-ov-max-tokens', 'maxTokens', false, Number); bindOv('scp-sp-ov-history-limit', 'localHistoryLimit', false, Number);
         bindOv('scp-sp-ov-reasoning-trim', 'reasoningTrimStrings'); bindOv('scp-sp-ov-char-edit-prompt', 'charEditPrompt');
         bindOv('scp-sp-ov-lb-manage-prompt', 'lorebookManagePrompt'); bindOv('scp-sp-ov-chat-edit-prompt', 'chatEditPrompt');
+        bindOv('scp-sp-ov-preset-edit-prompt', 'presetEditPrompt');
         {
             let _sysOvDebounce = 0;
             document.getElementById('scp-sp-ov-sysprompt')?.addEventListener('input', e => {
@@ -12373,6 +12425,7 @@ ${scopeHtml}
         bindOv('scp-sp-ov-char-edit-enabled',  'charEditAIEnabled',        true);
         bindOv('scp-sp-ov-lb-ai-enabled',      'lorebookAIManageEnabled',  true);
         bindOv('scp-sp-ov-chat-edit-enabled',  'chatEditAIEnabled',        true);
+        bindOv('scp-sp-ov-preset-edit-enabled','presetEditAIEnabled',      true);
         bindOv('scp-sp-ov-lb-auto-kw',         'lorebookAutoKeyword',      true);
 
         // Override streaming buttons
@@ -13814,7 +13867,10 @@ ${resultHtml}
             historyHTML = `<div class="scp-cl-history">` +
                 past.map(entry => {
                     const li = (entry.notes || []).map(n => `<li>${n}</li>`).join('');
-                    return `<details class="scp-cl-entry">
+                    const divider = entry.version === FORK_SINCE_VERSION
+                        ? `<div class="scp-cl-fork-divider">Далее — изменения форка</div>`
+                        : '';
+                    return `${divider}<details class="scp-cl-entry">
                     <summary class="scp-cl-entry-summary">
                         <span class="scp-cl-entry-ver">v${escHtml(entry.version)}</span>
                         <span style="flex:1;opacity:.5">${escHtml(entry.date || '')}</span>
@@ -21721,23 +21777,32 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
             try {
                 const res = await applyPresetChanges(changes, presetName, promptsRef);
                 if (res.error) {
+                    _dbgAdd('PRESET_APPLY_FAILED', { error: res.error, ops: changes.length, preset: oai.preset_settings_openai });
                     toastr.error(res.error, EXT_DISPLAY, { timeOut: 12000 });
                     applyBtn.disabled = false;
                     applyBtn.textContent = 'Применить всё';
                     return;
                 }
                 const skippedNote = res.skipped?.length ? `, пропущено ${res.skipped.length}` : '';
-                toastr.success(`Пресет обновлён (${res.applied.length}${skippedNote})`
-                    + (res.snapshotName ? `. Снапшот: «${res.snapshotName}»` : ''), EXT_DISPLAY, { timeOut: 12000 });
+                if (res.applied.length) {
+                    toastr.success(`Пресет обновлён (${res.applied.length}${skippedNote})`
+                        + (res.snapshotName ? `. Снапшот: «${res.snapshotName}»` : ''), EXT_DISPLAY, { timeOut: 12000 });
+                } else {
+                    toastr.warning(`Правки пресета не применены (пропущено: ${res.skipped?.length || 0}). Попросите ИИ заново прочитать пресет и указать точные имена блоков.`, EXT_DISPLAY, { timeOut: 12000 });
+                }
                 finish();
             } catch (e) {
+                _dbgAdd('PRESET_APPLY_FAILED', { error: e.message, ops: changes.length, preset: oai.preset_settings_openai });
                 toastr.error(`Ошибка: ${e.message}`, EXT_DISPLAY);
                 applyBtn.disabled = false;
                 applyBtn.textContent = 'Применить всё';
             }
         });
 
-        rejectBtn.addEventListener('click', finish);
+        rejectBtn.addEventListener('click', () => {
+            _dbgAdd('PRESET_REJECTED', { ops: changes.length, preset: oai.preset_settings_openai });
+            finish();
+        });
 
         footer.appendChild(applyBtn);
         footer.appendChild(rejectBtn);

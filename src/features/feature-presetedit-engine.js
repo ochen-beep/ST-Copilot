@@ -20,9 +20,12 @@ const ROLES = ['system', 'user', 'assistant'];
 
 export function buildPresetEditAIInstructions(settings) {
     if (!settings.presetEditAIEnabled) return '';
-    const base = (settings.presetEditPrompt || DEFAULT_PRESET_EDIT_DIRECTIVE.trim())
-        .replace('{{preset_edit_format}}', PRESET_EDIT_FORMAT_BLOCK);
-    return `<preset_editing>\n${base}\n</preset_editing>`;
+    let base = settings.presetEditPrompt || DEFAULT_PRESET_EDIT_DIRECTIVE.trim();
+    // Contract guarantee (same as the lorebook/tools prompts): a custom
+    // directive without the output placeholder never shows the model the block
+    // format, so proposals come back malformed and unappliable.
+    if (!base.includes('{{preset_edit_format}}')) base += '\n\n{{preset_edit_format}}';
+    return `<preset_editing>\n${base.replace('{{preset_edit_format}}', PRESET_EDIT_FORMAT_BLOCK)}\n</preset_editing>`;
 }
 
 export function parsePresetChangesFromText(text) {
@@ -219,7 +222,6 @@ export async function applyPresetChanges(changes, presetName, promptsRefAtRender
         const mainSync = [...applied].reverse().find(a => a.mainContent !== undefined);
         if (mainSync) oai.system_prompt = mainSync.mainContent;
         await _saveCurrentPreset(oai);
-        _dbgAdd('PRESET_APPLIED', { applied: applied.length, skipped: skipped.length, snapshot: snapshotName || undefined });
         // Re-render the prompt manager straight from the mutated oai_settings.
         // Do NOT trigger the preset dropdown's change event here: it reloads
         // oai_settings from ST's per-preset cache, which the native button's
@@ -228,7 +230,19 @@ export async function applyPresetChanges(changes, presetName, promptsRefAtRender
         try {
             const mod = await import('/scripts/openai.js');
             mod.promptManager?.render?.();
-        } catch (_) { /* PM unavailable — settings UI just stays stale */ }
+        } catch (e) {
+            // Silently stale prompt manager reads as "nothing was applied".
+            _dbgAdd('PRESET_PM_RENDER_FAILED', { error: e.message });
+        }
     }
+    // Logged on every error-free return, all-skipped included: a zero-applied
+    // apply must stay distinguishable from an apply that never ran. Names and
+    // identifiers only — block contents are RP data and never enter the log.
+    _dbgAdd('PRESET_APPLIED', {
+        preset: oai.preset_settings_openai,
+        ops: applied.map(a => `${a.action}:${a.target}${a.fields ? `[${a.fields.join(',')}]` : ''}`),
+        skipped: skipped.map(s => `${s.action}:${s.target} (${s.reason})`),
+        snapshot: snapshotName || undefined,
+    });
     return { applied, skipped, snapshotName };
 }

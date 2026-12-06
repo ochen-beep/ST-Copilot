@@ -1,7 +1,7 @@
 // Widgets: completion sounds (synth + settings UI), the changelog modal and
 // the favorites panel. Split out of ui-widgets.js (now a re-export facade);
 // preset builders and the context inspector live in sibling submodules.
-import { CHANGELOG, EXT_DISPLAY, I } from '../constants.js';
+import { CHANGELOG, FORK_SINCE_VERSION, EXT_DISPLAY, I } from '../constants.js';
 import { getSettings, saveSettings, getCurrentSession, toggleStarMessage, getStarredMessages } from '../session.js';
 import { escHtml, showCustomDialog } from '../utils/util-dom.js';
 // ─── Sounds ─────────────────────────────────────────────────────────────
@@ -116,7 +116,10 @@ export function buildChangelogHTML() {
         historyHTML = `<div class="scp-cl-history">` +
             past.map(entry => {
                 const li = (entry.notes || []).map(n => `<li>${n}</li>`).join('');
-                return `<details class="scp-cl-entry">
+                const divider = entry.version === FORK_SINCE_VERSION
+                    ? `<div class="scp-cl-fork-divider">Далее — изменения форка</div>`
+                    : '';
+                return `${divider}<details class="scp-cl-entry">
                     <summary class="scp-cl-entry-summary">
                         <span class="scp-cl-entry-ver">v${escHtml(entry.version)}</span>
                         <span style="flex:1;opacity:.5">${escHtml(entry.date || '')}</span>

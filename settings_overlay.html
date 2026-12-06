@@ -225,6 +225,11 @@
           <div class="scp-sp-group-title"><i class="fa-solid fa-sliders"></i> ИИ-редактирование пресета</div>
           <label class="scp-sp-check"><input type="checkbox" id="scp-sp-preset-edit-enabled"><span>Включить ИИ-редактирование пресета (влияет на основной ролевой чат!)</span></label>
           <p class="scp-sp-hint" style="margin:6px 0 0">Правки блоков активного пресета через карточки; правки на месте создают бэкап-пресет. По умолчанию выключено.</p>
+          <div class="scp-sp-field" style="margin-top:6px">
+            <label class="scp-sp-label">Промпт ИИ-редактирования пресета <span class="scp-sp-hint">макросы: {{preset_edit_format}}</span></label>
+            <textarea class="scp-sp-textarea" id="scp-sp-preset-edit-prompt" rows="5" style="font-family:monospace;font-size:11px"></textarea>
+            <button class="scp-action-btn" id="scp-sp-reset-preset-edit-prompt" style="margin-top:4px">${I.refresh}<span>Сбросить по умолчанию</span></button>
+          </div>
         </div>
 
         <div class="scp-sp-group">
@@ -509,6 +514,22 @@
             <div id="scp-sp-ov-chat-preset-manager"></div>
           </div>
           <textarea class="scp-sp-textarea" id="scp-sp-ov-chat-edit-prompt" rows="3" placeholder="Использовать глобальный..."></textarea>
+
+          <div style="height:1px;background:rgba(255,255,255,0.06);margin:8px 0"></div>
+
+          <!-- Preset editing -->
+          <div class="scp-sp-ov-check-row">
+            <label class="scp-sp-check"><input type="checkbox" id="scp-sp-ov-preset-edit-enabled"><span>ИИ-редактирование пресета</span></label>
+            <button class="scp-sp-ov-clear" data-ovkey="presetEditAIEnabled" title="Сбросить переопределение" disabled>↺</button>
+          </div>
+          <div class="scp-sp-ov-label-row" style="margin-top:4px">
+            <label class="scp-sp-ov-label scp-sp-label" data-ovkey="presetEditPrompt">Промпт редактирования пресета</label>
+            <button class="scp-sp-ov-clear" data-ovkey="presetEditPrompt" title="Сбросить переопределение" disabled>↺</button>
+          </div>
+          <div style="margin-bottom:8px">
+            <div id="scp-sp-ov-preset-preset-manager"></div>
+          </div>
+          <textarea class="scp-sp-textarea" id="scp-sp-ov-preset-edit-prompt" rows="3" placeholder="Использовать глобальный..."></textarea>
         </div>
 
       </div>

@@ -1,5 +1,6 @@
-import { describe, it, expect } from 'vitest';
-import { parsePresetChangesFromText, stripPresetChangesBlock, _sanitizePresetChanges, buildPresetEditAIInstructions } from '../src/features/feature-presetedit-engine.js';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { parsePresetChangesFromText, stripPresetChangesBlock, _sanitizePresetChanges, buildPresetEditAIInstructions, applyPresetChanges } from '../src/features/feature-presetedit-engine.js';
+import { DBG_STATE } from '../src/state.js';
 
 describe('parsePresetChangesFromText', () => {
     it('парсит валидный блок со всеми тремя операциями', () => {
@@ -79,5 +80,50 @@ describe('buildPresetEditAIInstructions — тумблер', () => {
         expect(s).toContain('<preset_editing>');
         expect(s).toContain('```preset-changes');
         expect(s).toContain('add_variant');
+    });
+});
+
+describe('applyPresetChanges — apply outcome and its log event', () => {
+    // Only the runtime pieces the apply path touches: the prompt/order store,
+    // the preset save endpoint and the debug ring.
+    const makeOai = () => ({
+        preset_settings_openai: 'Test',
+        prompts: [
+            { identifier: 'main', name: 'Main Prompt', content: 'Write {{char}}', role: 'system' },
+            { identifier: 'chatHistory', name: 'Chat History', marker: true },
+        ],
+        prompt_order: [{ character_id: 100001, order: [{ identifier: 'main', enabled: true }, { identifier: 'chatHistory', enabled: true }] }],
+    });
+
+    beforeEach(() => {
+        vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true })));
+        vi.doMock('/scripts/openai.js', () => ({ getChatCompletionPreset: () => ({}), promptManager: { render: vi.fn() } }));
+        DBG_STATE.log.length = 0;
+    });
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        delete SillyTavern.getContext().chatCompletionSettings;
+    });
+
+    it('applies a toggle and logs the op by name, never by block content', async () => {
+        const ctx = SillyTavern.getContext();
+        ctx.chatCompletionSettings = makeOai();
+        const res = await applyPresetChanges([{ action: 'toggle', identifier: 'main', enabled: false }], 'Test');
+        expect(res.applied).toHaveLength(1);
+        expect(ctx.chatCompletionSettings.prompt_order[0].order[0].enabled).toBe(false);
+        const ev = DBG_STATE.log.find(e => e.type === 'PRESET_APPLIED');
+        expect(ev?.payload).toMatchObject({ preset: 'Test', ops: ['toggle:main'], skipped: [] });
+        expect(JSON.stringify(ev?.payload)).not.toContain('Write {{char}}');
+    });
+
+    it('logs an all-skipped apply and leaves the preset unsaved', async () => {
+        const ctx = SillyTavern.getContext();
+        ctx.chatCompletionSettings = makeOai();
+        const res = await applyPresetChanges([{ action: 'toggle', identifier: 'missing', enabled: false }], 'Test');
+        expect(res.applied).toHaveLength(0);
+        expect(res.skipped).toHaveLength(1);
+        const ev = DBG_STATE.log.find(e => e.type === 'PRESET_APPLIED');
+        expect(ev?.payload).toMatchObject({ ops: [], skipped: ['toggle:missing (block not in prompt order)'] });
+        expect(fetch).not.toHaveBeenCalled();
     });
 });

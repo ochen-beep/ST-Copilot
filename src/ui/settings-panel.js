@@ -2,7 +2,7 @@
 // ST-drawer listeners, and the quick-prompts settings list. Split out of
 // ui-settings.js; registry/engine/profiles functions are imported from the
 // sibling submodules directly, not through the facade.
-import { THEME_PRESETS, EXT_DISPLAY, DEFAULT_SYSTEM_PROMPT, DEFAULT_CHAR_EDIT_DIRECTIVE, DEFAULT_LB_MANAGE_PROMPT, DEFAULT_CHAT_EDIT_DIRECTIVE, DEFAULT_TOOLS_PROMPT, DEFAULT_MEMORY_PROMPT, I } from '../constants.js';
+import { THEME_PRESETS, EXT_DISPLAY, DEFAULT_SYSTEM_PROMPT, DEFAULT_CHAR_EDIT_DIRECTIVE, DEFAULT_LB_MANAGE_PROMPT, DEFAULT_CHAT_EDIT_DIRECTIVE, DEFAULT_TOOLS_PROMPT, DEFAULT_MEMORY_PROMPT, DEFAULT_PRESET_EDIT_DIRECTIVE, I } from '../constants.js';
 import { getSettings, saveSettings, getBindingKey, hasSessionOverrides, setSessionOverride, clearAllSessionOverrides, getCurrentSession, initChatBucket, deleteSessionFile } from '../session.js';
 import { showCustomDialog } from '../utils/util-dom.js';
 import { bringWindowToFront } from './ui-window.js';
@@ -30,6 +30,7 @@ export function openSettingsPanel() {
         mkPresetMgr('scp-sp-ov-char-preset-manager',     'scp-sp-ov-char-edit-prompt', 'charEditPromptPresets');
         mkPresetMgr('scp-sp-ov-lb-preset-manager',       'scp-sp-ov-lb-manage-prompt', 'lbEditPromptPresets');
         mkPresetMgr('scp-sp-ov-chat-preset-manager',     'scp-sp-ov-chat-edit-prompt', 'chatEditPromptPresets');
+        mkPresetMgr('scp-sp-ov-preset-preset-manager',   'scp-sp-ov-preset-edit-prompt', 'presetEditPromptPresets');
     }).catch(() => {});
     import('../features/feature-character-ui.js').then(m => m.refreshAltGreetingsPickers());
     overlay.style.display = 'flex'; updateSessionOverrideIndicator();
@@ -293,6 +294,12 @@ export function setupSettingsPanelListeners() {
         ['scp-sp-chat-edit-prompt', 'scp-chat-edit-prompt-st'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_CHAT_EDIT_DIRECTIVE.trim(); });
         import('./ui-chat.js').then(m => m.updateMsgCount(getCurrentSession())); toastr.success('Промпт редактирования чата сброшен.', EXT_DISPLAY);
     });
+    document.getElementById('scp-sp-reset-preset-edit-prompt')?.addEventListener('click', async () => {
+        const ok = await showCustomDialog({ type: 'confirm', title: 'Сбросить промпт редактирования пресета', message: 'Сбросить к значению по умолчанию?' }); if (!ok) return;
+        getSettings().presetEditPrompt = ''; saveSettings(); _markDirty('config');
+        ['scp-sp-preset-edit-prompt', 'scp-preset-edit-prompt-st'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_PRESET_EDIT_DIRECTIVE.trim(); });
+        import('./ui-chat.js').then(m => m.updateMsgCount(getCurrentSession())); toastr.success('Промпт редактирования пресета сброшен.', EXT_DISPLAY);
+    });
     document.getElementById('scp-sp-reset-memory-prompt')?.addEventListener('click', async () => {
         const ok = await showCustomDialog({ type: 'confirm', title: 'Сбросить промпт', message: 'Сбросить промпт памяти к значению по умолчанию?' }); if (!ok) return;
         getSettings().memoryManagePrompt = DEFAULT_MEMORY_PROMPT; saveSettings();
@@ -362,6 +369,7 @@ export function setupSettingsPanelListeners() {
     bindOv('scp-sp-ov-max-tokens', 'maxTokens', false, Number); bindOv('scp-sp-ov-history-limit', 'localHistoryLimit', false, Number);
     bindOv('scp-sp-ov-reasoning-trim', 'reasoningTrimStrings'); bindOv('scp-sp-ov-char-edit-prompt', 'charEditPrompt');
     bindOv('scp-sp-ov-lb-manage-prompt', 'lorebookManagePrompt'); bindOv('scp-sp-ov-chat-edit-prompt', 'chatEditPrompt');
+    bindOv('scp-sp-ov-preset-edit-prompt', 'presetEditPrompt');
     {
         let _sysOvDebounce = 0;
         document.getElementById('scp-sp-ov-sysprompt')?.addEventListener('input', e => {
@@ -377,6 +385,7 @@ export function setupSettingsPanelListeners() {
     bindOv('scp-sp-ov-char-edit-enabled',  'charEditAIEnabled',        true);
     bindOv('scp-sp-ov-lb-ai-enabled',      'lorebookAIManageEnabled',  true);
     bindOv('scp-sp-ov-chat-edit-enabled',  'chatEditAIEnabled',        true);
+    bindOv('scp-sp-ov-preset-edit-enabled','presetEditAIEnabled',      true);
     bindOv('scp-sp-ov-lb-auto-kw',         'lorebookAutoKeyword',      true);
 
     // Override streaming buttons

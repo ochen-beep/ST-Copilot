@@ -1,4 +1,4 @@
-export { CHANGELOG } from './changelog.js';
+export { CHANGELOG, FORK_SINCE_VERSION } from './changelog.js';
 export { QP_ICON_POOL } from './constants-emoji.js';
 
 export const EXT_NAME = 'st_copilot';

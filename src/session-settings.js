@@ -91,6 +91,7 @@ const DEFAULT_SETTINGS = {
     chatEditAIEnabled: true,
     chatEditPrompt: '',
     presetEditAIEnabled: false,
+    presetEditPrompt: '',
     toolsEnabled_get_preset_info: true,
     lorebookExcludedBooks: [],
     pickerPreviewLines: 1,

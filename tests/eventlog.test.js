@@ -42,6 +42,10 @@ describe('util-eventlog', () => {
         expect(isSignalEvent('STORAGE_WRITE_FAILED')).toBe(true);
         expect(isSignalEvent('WINDOW_ERROR')).toBe(true);
         expect(isSignalEvent('UI_ERROR_POPUP')).toBe(true);
+        // Preset edits mutate a global ST preset: every outcome must survive F5.
+        expect(isSignalEvent('PRESET_APPLIED')).toBe(true);
+        expect(isSignalEvent('PRESET_APPLY_FAILED')).toBe(true);
+        expect(isSignalEvent('PRESET_REJECTED')).toBe(true);
         // Noise: excluded by design (they live in the volatile debug ring).
         expect(isSignalEvent('LB_PROPOSAL_CARD_RENDER')).toBe(false);
         expect(isSignalEvent('MEM_ADDED')).toBe(false);

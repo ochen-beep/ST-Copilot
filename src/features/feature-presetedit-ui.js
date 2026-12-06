@@ -8,6 +8,7 @@ import { EXT_DISPLAY } from '../constants.js';
 import { applyPresetChanges, stripPresetChangesBlock } from './feature-presetedit-engine.js';
 import { getCurrentSession, saveSessionsToMetadata } from '../session.js';
 import { escHtml } from '../utils/util-dom.js';
+import { _dbgAdd } from '../utils/util-debug.js';
 
 const ACTION_LABELS = {
     add_variant: '<i class="fa-solid fa-clone" style="margin-right:4px;"></i> Вариант',
@@ -96,23 +97,32 @@ export function renderPresetProposalCard(changes, msgEl, presetName) {
         try {
             const res = await applyPresetChanges(changes, presetName, promptsRef);
             if (res.error) {
+                _dbgAdd('PRESET_APPLY_FAILED', { error: res.error, ops: changes.length, preset: oai.preset_settings_openai });
                 toastr.error(res.error, EXT_DISPLAY, { timeOut: 12000 });
                 applyBtn.disabled = false;
                 applyBtn.textContent = 'Применить всё';
                 return;
             }
             const skippedNote = res.skipped?.length ? `, пропущено ${res.skipped.length}` : '';
-            toastr.success(`Пресет обновлён (${res.applied.length}${skippedNote})`
-                + (res.snapshotName ? `. Снапшот: «${res.snapshotName}»` : ''), EXT_DISPLAY, { timeOut: 12000 });
+            if (res.applied.length) {
+                toastr.success(`Пресет обновлён (${res.applied.length}${skippedNote})`
+                    + (res.snapshotName ? `. Снапшот: «${res.snapshotName}»` : ''), EXT_DISPLAY, { timeOut: 12000 });
+            } else {
+                toastr.warning(`Правки пресета не применены (пропущено: ${res.skipped?.length || 0}). Попросите ИИ заново прочитать пресет и указать точные имена блоков.`, EXT_DISPLAY, { timeOut: 12000 });
+            }
             finish();
         } catch (e) {
+            _dbgAdd('PRESET_APPLY_FAILED', { error: e.message, ops: changes.length, preset: oai.preset_settings_openai });
             toastr.error(`Ошибка: ${e.message}`, EXT_DISPLAY);
             applyBtn.disabled = false;
             applyBtn.textContent = 'Применить всё';
         }
     });
 
-    rejectBtn.addEventListener('click', finish);
+    rejectBtn.addEventListener('click', () => {
+        _dbgAdd('PRESET_REJECTED', { ops: changes.length, preset: oai.preset_settings_openai });
+        finish();
+    });
 
     footer.appendChild(applyBtn);
     footer.appendChild(rejectBtn);

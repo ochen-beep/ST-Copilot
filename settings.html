@@ -298,6 +298,11 @@
                         <p style="font-size:11px; color:#888; margin:8px 0 0">
                             Модель сможет предлагать правки блоков активного пресета (вариант-копии, метаданные, тогглы). Перед применением показывается карточка с диффом; правки на месте создают бэкап-пресет. По умолчанию выключено.
                         </p>
+                        <label style="font-size:11px; color:#888; display:block; margin:10px 0 4px">
+                            Промпт ИИ-редактирования пресета
+                            <span style="font-size:10px; opacity:.65"> — макросы: <code style="font-size:10px;background:rgba(0,0,0,.3);padding:1px 4px;border-radius:3px">{{preset_edit_format}}</code></span>
+                        </label>
+                        <textarea id="scp-preset-edit-prompt-st" class="text_pole autoSetHeight" rows="5" style="font-size:12px; margin-top:4px; font-family:monospace"></textarea>
                     </div>
                 </div>
 

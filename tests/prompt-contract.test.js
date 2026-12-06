@@ -35,6 +35,27 @@ describe('tools prompt contract', () => {
     });
 });
 
+describe('preset edit prompt contract', () => {
+    it('default directive keeps the fence example', async () => {
+        const pe = await import('../src/features/feature-presetedit-engine.js');
+        const directive = pe.buildPresetEditAIInstructions({ presetEditAIEnabled: true });
+        expect(directive).toContain('```preset-changes');
+    });
+
+    it('custom directive without the format placeholder still gets the contract', async () => {
+        const pe = await import('../src/features/feature-presetedit-engine.js');
+        const directive = pe.buildPresetEditAIInstructions({ presetEditAIEnabled: true, presetEditPrompt: 'Только по прямой просьбе.' });
+        expect(directive).toContain('Только по прямой просьбе');
+        expect(directive).toContain('```preset-changes');
+    });
+
+    it('custom directive with the placeholder — no duplicate contract', async () => {
+        const pe = await import('../src/features/feature-presetedit-engine.js');
+        const directive = pe.buildPresetEditAIInstructions({ presetEditAIEnabled: true, presetEditPrompt: 'Правки.\n{{preset_edit_format}}' });
+        expect(directive.match(/```preset-changes/g)).toHaveLength(1);
+    });
+});
+
 describe('lorebook manage prompt contract', () => {
     it('default prompt keeps the lorebook-changes block', () => {
         const instructions = lb.buildLBAIInstructions({ lorebookAIManageEnabled: true });
