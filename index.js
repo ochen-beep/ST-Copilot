@@ -8919,10 +8919,16 @@ ${scopeHtml}
         return null;
     }
 
-    // Событие об обновлении сообщения — на каждое изменение, а вот само сохранение
-    // чата (сериализация всего чата на диск) — один раз в конце applyChatChanges:
-    // раньше bulk-правка из N сообщений делала N полных saveChat подряд.
+    // Message-updated event per change; the chat itself (serializing the whole chat
+    // to disk) is saved once at the end of applyChatChanges: a bulk edit of N
+    // messages used to run N full saveChat calls in a row.
     async function _saveChatMessage(ctx, idx, msg) {
+        // Keep the active swipe slot in step with the text. ST itself does this on
+        // every message change; a branch cut from a swipe is rebuilt from the slot,
+        // so an edit that only touched `mes` would vanish in the new branch.
+        if (Array.isArray(msg?.swipes) && Number.isInteger(msg?.swipe_id) && typeof msg.swipes[msg.swipe_id] === 'string') {
+            msg.swipes[msg.swipe_id] = msg.mes;
+        }
         try {
             const es = ctx.eventSource || window.eventSource;
             const et = ctx.event_types || window.event_types;
