@@ -149,9 +149,9 @@ function _normalizeAnchorChar(ch) {
 // no cross-char NFC composition / grapheme clustering — upgrade path:
 // Intl.Segmenter position map like Diegetic's anchor.js if misses show.
 
-// Все вхождения якоря: literal → whitespace-толерантный (переносы строк и
-// кратные пробелы внутри якоря) → нормализованный (регистр, ё/е, кавычки,
-// тире). Никакого прочего фаззи-подбора.
+// All occurrences of an anchor: literal → whitespace-tolerant (line breaks and
+// repeated spaces inside the anchor) → normalized (case, ё/е, quotes, dashes).
+// No other fuzzy matching.
 function _findAllRanges(src, query) {
     const q = query.trim();
     if (!q) return [];
@@ -172,12 +172,15 @@ function _findAllRanges(src, query) {
         if (out.length) return out;
     }
 
-    // Нормализованный проход: якорь в другой форме юникода (ё/е, «» vs "",
-    // тире, NBSP, регистр). Нормализация — 1:1 на кодовую точку, поэтому
-    // совпадение ищется по массиву нормализованных символов и проецируется
-    // обратно на исходные индексы — заменяется исходный спан.
-    // ponytail: O(n·m) скан на промахе — поля лорбука/сообщения малы;
-    // KMP по нормализованному массиву, если когда-нибудь станет медленно.
+    // Normalized pass: the anchor in a different unicode form (ё/е, «» vs "",
+    // dashes, NBSP, case). Normalization is 1:1 per code point, so the match is
+    // looked up in the normalized char array and projected back onto the
+    // original indexes — the original span gets replaced.
+    // Dash runs are the one exception: consecutive dash characters collapse
+    // into a single entry on both sides. A model transcribes a dialogue em dash
+    // as "--", and a 1:1 char map can never equate a one-char and a two-char mark.
+    // ponytail: O(n·m) scan on a miss — lorebook/message fields are small;
+    // KMP over the normalized array if it ever gets slow.
     const hsEntries = [];
     const hsMap = [];
     let lastWasSpace = false;
@@ -189,7 +192,9 @@ function _findAllRanges(src, query) {
             continue;
         }
         lastWasSpace = false;
-        hsEntries.push(_normalizeAnchorChar(ch));
+        const norm = _normalizeAnchorChar(ch);
+        if (norm === '-' && hsEntries[hsEntries.length - 1] === '-') { srcIdx += ch.length; continue; }
+        hsEntries.push(norm);
         hsMap.push(srcIdx);
         srcIdx += ch.length;
     }
@@ -201,7 +206,9 @@ function _findAllRanges(src, query) {
             continue;
         }
         nqLastSpace = false;
-        nqEntries.push(_normalizeAnchorChar(ch));
+        const norm = _normalizeAnchorChar(ch);
+        if (norm === '-' && nqEntries[nqEntries.length - 1] === '-') continue;
+        nqEntries.push(norm);
     }
     if (!nqEntries.length) return out;
 

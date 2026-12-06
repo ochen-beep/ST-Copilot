@@ -240,6 +240,34 @@ describe('applySearchReplaceToField', () => {
     expect(r.result).toBe('миг — и тишина');
   });
 
+  it('два дефиса в якоре vs тире в поле — совпадает (модель пишет «--» вместо «—»)', () => {
+    const r = applySearchReplaceToField('Тишина.\n\n— У тебя смешная привычка, — бросил он.', '-- У тебя смешная привычка', 'X');
+    expect(r.matched).toBe(true);
+    expect(r.result).toBe('Тишина.\n\nX, — бросил он.');
+  });
+
+  it('тире в якоре vs два дефиса в поле — совпадает и в обратную сторону', () => {
+    const r = applySearchReplaceToField('а -- б', 'а — б', 'в');
+    expect(r.matched).toBe(true);
+    expect(r.result).toBe('в');
+  });
+
+  it('два тире через пробел — не одна серия, с якорем из одного тире не совпадает', () => {
+    const r = applySearchReplaceToField('а — — б', 'а - б', 'в');
+    expect(r.matched).toBe(false);
+    expect(r.result).toBe('а — — б');
+  });
+
+  it('диапазонный якорь: начало с «--» на тексте с тире — диапазон срабатывает', () => {
+    const r = applySearchReplaceToField(
+      'Он свернул. — У тебя смешная привычка, — сказал он и ушёл. Один за утро.',
+      '-- У тебя смешная || Один за утро.',
+      '[X]'
+    );
+    expect(r.matched).toBe(true);
+    expect(r.result).toBe('Он свернул. [X]');
+  });
+
   it('NBSP в поле vs обычный пробел в якоре — совпадает', () => {
     const r = applySearchReplaceToField('раз\u00A0два', 'раз два', 'три');
     expect(r.matched).toBe(true);
