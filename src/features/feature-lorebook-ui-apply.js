@@ -6,7 +6,7 @@ import { getCurrentSession, addMessage, deleteMsg } from '../session.js';
 import { _dbgAdd } from '../utils/util-debug.js';
 import { escHtml } from '../utils/util-dom.js';
 import { openTextDiffModal } from '../utils/util-diff.js';
-import { resolveLBChangeTarget, getActiveLorebookNames, bindNewLorebookToCharacter, wiCache, saveWorldInfoBook } from './feature-lorebook-engine.js';
+import { resolveLBChangeTarget, getActiveLorebookNames, bindNewLorebookToCharacter, canAutoBindBook, nearestLorebookName, wiCache, saveWorldInfoBook } from './feature-lorebook-engine.js';
 import { applyPatchToField } from '../utils/util-text.js';
 import { updateMsgCount, scrollToBottom, addHistoryToSwipe } from '../ui/ui-chat.js';
 import { recordStat, SM } from './feature-stats.js';
@@ -175,8 +175,8 @@ export function applyLBChanges(changes, afterMsgId = null) {
 
 async function _applyLBChangesInner(changes, afterMsgId = null) {
     console.log(`[${EXT_DISPLAY}] applyLBChanges: processing ${changes.length} change(s)`, JSON.parse(JSON.stringify(changes)));
-    const bookCache = {};      // bookName -> рабочая копия книги (клонируется при первом касании)
-    const origBooks = {};      // bookName -> исходный объект из wiCache (для отката при сбое сейва)
+    const bookCache = {};      // bookName -> working copy of the book (cloned on first touch)
+    const origBooks = {};      // bookName -> original object from wiCache (rollback on save failure)
     const successfulChanges =[];
 
     for (const change of changes) {
@@ -184,10 +184,19 @@ async function _applyLBChangesInner(changes, afterMsgId = null) {
 
         if (change.worldName && change.action !== 'delete') {
             const activeBooks = getActiveLorebookNames();
-            
+
             if (!activeBooks.includes(change.worldName)) {
+                // A name ST has never heard of is a model slip unless the change
+                // itself creates the book: binding here would leave an empty
+                // lorebook on disk, and the edit would still find no entry.
+                if (!canAutoBindBook(change.worldName, change.action)) {
+                    const nearest = nearestLorebookName(change.worldName);
+                    _dbgAdd('LB_TARGET_UNRESOLVED', { bookName: change.worldName, action: change.action, uid: change.uid, nearest });
+                    toastr.warning(`[ЛБ] Лорбук «${escHtml(change.worldName)}» не найден${nearest ? ` — возможно, имелась в виду «${escHtml(nearest)}»` : ''}. Правка записи «${escHtml(String(change.name || change.uid || '?'))}» пропущена.`, EXT_DISPLAY, { timeOut: 12000 });
+                    continue;
+                }
                 await bindNewLorebookToCharacter(change.worldName);
-                
+
                 const resolved = await resolveLBChangeTarget(change);
                 bookName = resolved.bookName;
                 data = resolved.data;
@@ -206,10 +215,10 @@ async function _applyLBChangesInner(changes, afterMsgId = null) {
             continue;
         }
 
-        // Работаем с клоном книги: неуспешный сейв не должен оставлять живой
-        // кэш мутированным относительно диска. wiCache подменяем на рабочую
-        // копию, чтобы последующие resolveLBChangeTarget в этом же вызове
-        // видели уже применённые изменения.
+        // Work on a clone of the book: a failed save must not leave the live
+        // cache mutated relative to disk. wiCache is swapped for the working
+        // copy so later resolveLBChangeTarget calls in this same run already
+        // see the applied changes.
         if (!bookCache[bookName]) {
             bookCache[bookName] = structuredClone(data);
             origBooks[bookName] = data;

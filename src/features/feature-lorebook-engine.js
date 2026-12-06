@@ -3,7 +3,7 @@ import { getCurrentSession, saveSettings, expandMacros } from '../session.js';
 import { _dbgAdd } from '../utils/util-debug.js';
 import { ST_WorldInfo, ST_Utils } from '../version.js';
 import { isMsgHidden } from '../utils/util-st.js';
-import { _repairJSON, proposalFenceBodyRegex, proposalStripRegexes } from '../utils/util-text.js';
+import { _repairJSON, proposalFenceBodyRegex, proposalStripRegexes, levenshtein } from '../utils/util-text.js';
 import { invalidateSystemPromptCache } from '../state.js';
 
 export const wiCache = {};
@@ -623,6 +623,33 @@ export async function bindNewLorebookToCharacter(bookName) {
         _dbgAdd('LB_AUTO_BIND_NEW_BOOK_FAILED', { bookName, error: e.message });
         console.error(`[ST-Copilot-Debug] Exception in bindNewLorebookToCharacter:`, e);
     }
+}
+
+// True when an apply may bring a not-yet-active book into the chat. 'add' is
+// the only action allowed to create a brand-new book; every other action may
+// only bind a book ST already has. A mistyped book name on a patch used to
+// create an empty lorebook file under the misspelled name.
+export function canAutoBindBook(bookName, action) {
+    if (action === 'add') return true;
+    const allBooks = window.world_names || ST_WorldInfo?.world_names || [];
+    return Array.isArray(allBooks) && allBooks.includes(bookName);
+}
+
+// Nearest active book by edit distance — a hint for a mistyped name, never an
+// auto-redirect: a patch must not silently land in a look-alike book. Ties and
+// short names give no hint.
+export function nearestLorebookName(bookName, maxDistance = 2) {
+    const target = String(bookName || '').trim().toLowerCase();
+    if (target.length < 5) return null;
+    let best = null;
+    let bestDist = maxDistance + 1;
+    let tie = false;
+    for (const name of getActiveLorebookNames()) {
+        const dist = levenshtein(target, name.toLowerCase().trim());
+        if (dist < bestDist) { bestDist = dist; best = name; tie = false; }
+        else if (dist === bestDist) tie = true;
+    }
+    return (!tie && best) ? best : null;
 }
 
 export async function resolveLBChangeTarget(change, strictBook = false) {
