@@ -1232,6 +1232,7 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
         'PROMPT_CACHE_MISS',
         'ASK_USER_TIMEOUT',
         'LB_APPLY_DONE',
+        'LB_TARGET_UNRESOLVED',
         'CHAR_APPLY_DONE',
         'CHATEDIT_APPLIED',
         'PRESET_APPLIED',
@@ -2026,9 +2027,9 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
     // no cross-char NFC composition / grapheme clustering — upgrade path:
     // Intl.Segmenter position map like Diegetic's anchor.js if misses show.
 
-    // Все вхождения якоря: literal → whitespace-толерантный (переносы строк и
-    // кратные пробелы внутри якоря) → нормализованный (регистр, ё/е, кавычки,
-    // тире). Никакого прочего фаззи-подбора.
+    // All occurrences of an anchor: literal → whitespace-tolerant (line breaks and
+    // repeated spaces inside the anchor) → normalized (case, ё/е, quotes, dashes).
+    // No other fuzzy matching.
     function _findAllRanges(src, query) {
         const q = query.trim();
         if (!q) return [];
@@ -2049,12 +2050,15 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
             if (out.length) return out;
         }
 
-        // Нормализованный проход: якорь в другой форме юникода (ё/е, «» vs "",
-        // тире, NBSP, регистр). Нормализация — 1:1 на кодовую точку, поэтому
-        // совпадение ищется по массиву нормализованных символов и проецируется
-        // обратно на исходные индексы — заменяется исходный спан.
-        // ponytail: O(n·m) скан на промахе — поля лорбука/сообщения малы;
-        // KMP по нормализованному массиву, если когда-нибудь станет медленно.
+        // Normalized pass: the anchor in a different unicode form (ё/е, «» vs "",
+        // dashes, NBSP, case). Normalization is 1:1 per code point, so the match is
+        // looked up in the normalized char array and projected back onto the
+        // original indexes — the original span gets replaced.
+        // Dash runs are the one exception: consecutive dash characters collapse
+        // into a single entry on both sides. A model transcribes a dialogue em dash
+        // as "--", and a 1:1 char map can never equate a one-char and a two-char mark.
+        // ponytail: O(n·m) scan on a miss — lorebook/message fields are small;
+        // KMP over the normalized array if it ever gets slow.
         const hsEntries = [];
         const hsMap = [];
         let lastWasSpace = false;
@@ -2066,7 +2070,9 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
                 continue;
             }
             lastWasSpace = false;
-            hsEntries.push(_normalizeAnchorChar(ch));
+            const norm = _normalizeAnchorChar(ch);
+            if (norm === '-' && hsEntries[hsEntries.length - 1] === '-') { srcIdx += ch.length; continue; }
+            hsEntries.push(norm);
             hsMap.push(srcIdx);
             srcIdx += ch.length;
         }
@@ -2078,7 +2084,9 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
                 continue;
             }
             nqLastSpace = false;
-            nqEntries.push(_normalizeAnchorChar(ch));
+            const norm = _normalizeAnchorChar(ch);
+            if (norm === '-' && nqEntries[nqEntries.length - 1] === '-') continue;
+            nqEntries.push(norm);
         }
         if (!nqEntries.length) return out;
 
@@ -2117,8 +2125,11 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
 
         if (!srch.trim()) return fail('пустой якорь');
 
-        // Диапазонный якорь "start || end" / "start ... end": снести всё между
-        // однозначными началом и концом. Не сошёлся — падаем в общий поиск ниже.
+        // Range anchor "start || end" / "start ... end": replace everything between
+        // the unambiguous start and end. When it does not resolve, fall through to
+        // the general search below. A miss names the part that was not found —
+        // which half failed is the first thing every anchor investigation needs.
+        let rangeMiss = null;
         let sepIdx = srch.indexOf(' || ');
         let sepLen = 4;
         if (sepIdx === -1) { sepIdx = srch.indexOf('||'); sepLen = 2; }
@@ -2131,14 +2142,15 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
             if (startPart && endPart) {
                 const s = _findUniqueRange(src, startPart);
                 if (s?.ambiguous) return fail(`начало якоря «${startPart.slice(0, 60)}» встречается несколько раз — уточни его`);
-                if (s) {
-                    const e = _findUniqueRange(src.slice(s.end), endPart);
-                    if (e?.ambiguous) return fail(`конец якоря «${endPart.slice(0, 60)}» встречается несколько раз — уточни его`);
-                    if (e) {
-                        const absEnd = s.end + e.end;
-                        return { result: src.slice(0, s.start) + repl + src.slice(absEnd), matched: true };
-                    }
+                const e = s ? _findUniqueRange(src.slice(s.end), endPart) : null;
+                if (e?.ambiguous) return fail(`конец якоря «${endPart.slice(0, 60)}» встречается несколько раз — уточни его`);
+                if (s && e) {
+                    const absEnd = s.end + e.end;
+                    return { result: src.slice(0, s.start) + repl + src.slice(absEnd), matched: true };
                 }
+                rangeMiss = !s
+                    ? `начало диапазонного якоря не найдено: «${startPart.slice(0, 60)}» — процитируй начало фрагмента дословно`
+                    : `конец диапазонного якоря не найден после начала: «${endPart.slice(0, 60)}» — конец должен идти в тексте позже начала`;
             }
         }
 
@@ -2150,7 +2162,7 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
         }
         if (m) return { result: src.slice(0, m.start) + repl + src.slice(m.end), matched: true };
 
-        return fail('якорь не найден — запроси точный текст поля инструментом чтения и процитируй его дословно');
+        return fail(rangeMiss || 'якорь не найден — запроси точный текст поля инструментом чтения и процитируй его дословно');
     }
 
     // Замена ВСЕХ вхождений якоря (режим patch.all): для «переименуй таверну везде».
@@ -3773,6 +3785,33 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
         }
     }
 
+    // True when an apply may bring a not-yet-active book into the chat. 'add' is
+    // the only action allowed to create a brand-new book; every other action may
+    // only bind a book ST already has. A mistyped book name on a patch used to
+    // create an empty lorebook file under the misspelled name.
+    function canAutoBindBook(bookName, action) {
+        if (action === 'add') return true;
+        const allBooks = window.world_names || ST_WorldInfo?.world_names || [];
+        return Array.isArray(allBooks) && allBooks.includes(bookName);
+    }
+
+    // Nearest active book by edit distance — a hint for a mistyped name, never an
+    // auto-redirect: a patch must not silently land in a look-alike book. Ties and
+    // short names give no hint.
+    function nearestLorebookName(bookName, maxDistance = 2) {
+        const target = String(bookName || '').trim().toLowerCase();
+        if (target.length < 5) return null;
+        let best = null;
+        let bestDist = maxDistance + 1;
+        let tie = false;
+        for (const name of getActiveLorebookNames()) {
+            const dist = levenshtein(target, name.toLowerCase().trim());
+            if (dist < bestDist) { bestDist = dist; best = name; tie = false; }
+            else if (dist === bestDist) tie = true;
+        }
+        return (!tie && best) ? best : null;
+    }
+
     async function resolveLBChangeTarget(change, strictBook = false) {
         let bookName = change.worldName || '';
         let targetUid = change.uid;
@@ -3906,6 +3945,7 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
         bookNameEq: bookNameEq,
         buildLBAIInstructions: buildLBAIInstructions,
         buildLorebookContextBlock: buildLorebookContextBlock,
+        canAutoBindBook: canAutoBindBook,
         expandOutletsAsync: expandOutletsAsync,
         fetchWorldInfoBook: fetchWorldInfoBook,
         getActiveLorebookNames: getActiveLorebookNames,
@@ -3917,6 +3957,7 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
         isEntryVisibleToTools: isEntryVisibleToTools,
         keywordMatchEntry: keywordMatchEntry,
         get lastActiveEntries () { return lastActiveEntries; },
+        nearestLorebookName: nearestLorebookName,
         parseLBChangesFromText: parseLBChangesFromText,
         resolveLBChangeTarget: resolveLBChangeTarget,
         saveWorldInfoBook: saveWorldInfoBook,
@@ -4777,8 +4818,8 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
 
     async function _applyLBChangesInner(changes, afterMsgId = null) {
         console.log(`[${EXT_DISPLAY}] applyLBChanges: processing ${changes.length} change(s)`, JSON.parse(JSON.stringify(changes)));
-        const bookCache = {};      // bookName -> рабочая копия книги (клонируется при первом касании)
-        const origBooks = {};      // bookName -> исходный объект из wiCache (для отката при сбое сейва)
+        const bookCache = {};      // bookName -> working copy of the book (cloned on first touch)
+        const origBooks = {};      // bookName -> original object from wiCache (rollback on save failure)
         const successfulChanges =[];
 
         for (const change of changes) {
@@ -4786,10 +4827,19 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
 
             if (change.worldName && change.action !== 'delete') {
                 const activeBooks = getActiveLorebookNames();
-                
+
                 if (!activeBooks.includes(change.worldName)) {
+                    // A name ST has never heard of is a model slip unless the change
+                    // itself creates the book: binding here would leave an empty
+                    // lorebook on disk, and the edit would still find no entry.
+                    if (!canAutoBindBook(change.worldName, change.action)) {
+                        const nearest = nearestLorebookName(change.worldName);
+                        _dbgAdd('LB_TARGET_UNRESOLVED', { bookName: change.worldName, action: change.action, uid: change.uid, nearest });
+                        toastr.warning(`[ЛБ] Лорбук «${escHtml(change.worldName)}» не найден${nearest ? ` — возможно, имелась в виду «${escHtml(nearest)}»` : ''}. Правка записи «${escHtml(String(change.name || change.uid || '?'))}» пропущена.`, EXT_DISPLAY, { timeOut: 12000 });
+                        continue;
+                    }
                     await bindNewLorebookToCharacter(change.worldName);
-                    
+
                     const resolved = await resolveLBChangeTarget(change);
                     bookName = resolved.bookName;
                     data = resolved.data;
@@ -4808,10 +4858,10 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
                 continue;
             }
 
-            // Работаем с клоном книги: неуспешный сейв не должен оставлять живой
-            // кэш мутированным относительно диска. wiCache подменяем на рабочую
-            // копию, чтобы последующие resolveLBChangeTarget в этом же вызове
-            // видели уже применённые изменения.
+            // Work on a clone of the book: a failed save must not leave the live
+            // cache mutated relative to disk. wiCache is swapped for the working
+            // copy so later resolveLBChangeTarget calls in this same run already
+            // see the applied changes.
             if (!bookCache[bookName]) {
                 bookCache[bookName] = structuredClone(data);
                 origBooks[bookName] = data;
