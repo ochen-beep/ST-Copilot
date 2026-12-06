@@ -28,6 +28,21 @@ describe('applyChatChanges возвращает только применённ�
         expect(SillyTavern.getContext().chat[0].mes).toBe('hello world');
     });
 
+    it('правка попадает и в слот текущего свайпа: ветка из этого свайпа не теряет правку', async () => {
+        const ctx = SillyTavern.getContext();
+        ctx.chat = [
+            { mes: 'original text', is_user: false, swipe_id: 0, swipes: ['original text', 'other variant'], swipe_info: [{}, {}] },
+            { mes: 'second message', is_user: true },
+        ];
+        const applied = await applyChatChanges([{
+            action: 'replace', msg_index: 0, patches: [{ search: 'original', replace: 'EDITED' }],
+        }]);
+        expect(applied).toHaveLength(1);
+        expect(ctx.chat[0].mes).toBe('EDITED text');
+        expect(ctx.chat[0].swipes[0]).toBe('EDITED text');
+        expect(ctx.chat[0].swipes[1]).toBe('other variant');
+    });
+
     it('delete с несуществующим индексом не попадает в применённые', async () => {
         const ok = { action: 'overwrite', msg_index: 1, content: 'rewritten' };
         const bad = { action: 'delete', msg_indices: [99] };
