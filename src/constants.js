@@ -542,6 +542,9 @@ export const THEME_CSS_MAP = {
 // earlier rounds stay verbatim until the generation's tool results exceed the keep budget.
 export const TOOL_RESULT_BUDGET = 50_000;
 export const TOOL_KEEP_BUDGET = 200_000;
+// Alternate swipes of the last message that fit in the prompt: one message can carry
+// hundreds of swipes, which would crowd out everything else.
+export const ALT_SWIPES_BUDGET = 100_000;
 
 export const TOOL_DEFINITIONS = [
     {

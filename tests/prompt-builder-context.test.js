@@ -1,6 +1,8 @@
-// roleplay_context numbers messages from zero for any chat length.
+// Prompt builder context blocks: chat indices stay valid for any chat length, and the
+// alternate swipes of the last assistant message are the newest that fit the budget.
 import { describe, it, expect, beforeEach } from 'vitest';
 import { assembleMessages } from '../src/api/prompt-builder.js';
+import { ALT_SWIPES_BUDGET } from '../src/constants.js';
 
 const ctx = SillyTavern.getContext();
 
@@ -31,3 +33,25 @@ describe('roleplay_context', () => {
     });
 });
 
+describe('alternate_swipes block', () => {
+    beforeEach(() => {
+        ctx.extensionSettings['st_copilot'] = { includeCharacterCard: false, includeUserPersonality: false, includeSystemPrompt: false, lorebookAutoKeyword: false, sessions: {} };
+    });
+
+    it('keeps every swipe while the block fits the budget', async () => {
+        const texts = ['a'.repeat(1000), 'b'.repeat(1000), 'c'.repeat(1000)];
+        const out = await build([{ mes: texts[1], is_user: false, swipe_id: 1, swipes: texts }], { includeAlternateSwipes: true });
+        expect(out).toContain('<swipe index="0">');
+        expect(out).toContain('<swipe index="2">');
+        expect(out).not.toContain('not shown');
+    });
+
+    it('keeps the newest swipes that fit and notes the rest', async () => {
+        const unit = Math.floor(ALT_SWIPES_BUDGET / 4) + 10;
+        const texts = Array.from({ length: 5 }, (_, i) => String(i).repeat(unit));
+        const out = await build([{ mes: texts[4], is_user: false, swipe_id: 4, swipes: texts }], { includeAlternateSwipes: true });
+        const kept = [...out.matchAll(/<swipe index="(\d+)">/g)].map(m => Number(m[1]));
+        expect(kept).toEqual([1, 2, 3]);
+        expect(out).toContain('<note>1 older swipe(s) not shown</note>');
+    });
+});

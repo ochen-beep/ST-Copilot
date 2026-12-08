@@ -1,4 +1,4 @@
-import { DEFAULT_SYSTEM_PROMPT, EXT_DISPLAY } from '.././constants.js';
+import { DEFAULT_SYSTEM_PROMPT, EXT_DISPLAY, ALT_SWIPES_BUDGET } from '.././constants.js';
 import { state, invalidateSystemPromptCache, decideSystemPromptCache } from '.././state.js';
 import { getEffectiveSettings, getCurrentSession, saveSessionsToMetadata, addMessage } from '.././session.js';
 import { _dbgAdd } from '.././utils/util-debug.js';
@@ -292,13 +292,25 @@ export async function assembleMessages(session, settings, pendingUserText, pendi
             if (lastAstMsg) {
                 const stChatMsg = ctx.chat[lastAstMsg.chatIndex];
                 if (stChatMsg && Array.isArray(stChatMsg.swipes) && stChatMsg.swipes.length > 1) {
-                    let swipesXml = '<alternate_swipes>\n';
+                    // Newest swipes that fit the budget, so a message with hundreds of
+                    // swipes cannot crowd out the rest of the prompt.
                     const activeSwipeId = stChatMsg.swipe_id ?? 0;
+                    const candidates = [];
                     stChatMsg.swipes.forEach((sw, idx) => {
                         if (idx === activeSwipeId) return;
                         const text = typeof sw === 'string' ? sw : (sw.mes || '');
-                        if (text) swipesXml += `<swipe index="${idx}">\n${text}\n</swipe>\n`;
+                        if (text) candidates.push({ idx, text });
                     });
+                    const kept = [];
+                    let size = 0;
+                    for (let i = candidates.length - 1; i >= 0; i--) {
+                        size += candidates[i].text.length;
+                        if (kept.length && size > ALT_SWIPES_BUDGET) break;
+                        kept.unshift(candidates[i]);
+                    }
+                    let swipesXml = '<alternate_swipes>\n';
+                    if (kept.length < candidates.length) swipesXml += `<note>${candidates.length - kept.length} older swipe(s) not shown</note>\n`;
+                    for (const c of kept) swipesXml += `<swipe index="${c.idx}">\n${c.text}\n</swipe>\n`;
                     swipesXml += '</alternate_swipes>\n';
                     lastAstMsg.content = swipesXml + lastAstMsg.content;
                 }
