@@ -254,7 +254,9 @@ export function getMainChatSlice(depth) {
     
     if (depth === 0) return [];
     const total = ctx.chat.length;
-    return ctx.chat.slice(-depth).map((m, i) => extractData(m, total - depth + i));
+    // A chat shorter than the depth would otherwise get negative indices.
+    const start = Math.max(0, total - depth);
+    return ctx.chat.slice(start).map((m, i) => extractData(m, start + i));
 }
 
 export async function assembleMessages(session, settings, pendingUserText, pendingAtts = null, genOpts = {}) {
