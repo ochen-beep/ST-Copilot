@@ -1,4 +1,4 @@
-import { DEFAULT_TOOLS_PROMPT, TOOL_DEFINITIONS } from '../constants.js';
+import { DEFAULT_TOOLS_PROMPT, TOOL_DEFINITIONS, TOOL_RESULT_BUDGET, TOOL_KEEP_BUDGET } from '../constants.js';
 import { escHtml } from '../utils/util-dom.js';
 import { _dbgAdd } from '../utils/util-debug.js';
 import { getSettings, saveSettings } from '../session.js';
@@ -225,6 +225,12 @@ export function setupToolsSettingsUI() {
         document.getElementById('scp-sp-tools-max-rounds')?.addEventListener('input', e => {
             getSettings().toolsMaxRounds = parseInt(e.target.value) || 5; saveSettings();
         });
+        document.getElementById('scp-sp-tools-result-budget')?.addEventListener('input', e => {
+            getSettings().toolsResultBudget = Math.max(1000, parseInt(e.target.value) || TOOL_RESULT_BUDGET); saveSettings();
+        });
+        document.getElementById('scp-sp-tools-keep-budget')?.addEventListener('input', e => {
+            getSettings().toolsKeepBudget = Math.max(1000, parseInt(e.target.value) || TOOL_KEEP_BUDGET); saveSettings();
+        });
         document.getElementById('scp-sp-tools-gen-retry')?.addEventListener('input', e => {
             getSettings().toolsGenRetryMax = Math.max(0, Math.min(3, parseInt(e.target.value) || 0)); saveSettings();
         });
@@ -249,6 +255,8 @@ export function setupToolsSettingsUI() {
     const setV = (id, val) => { const el = document.getElementById(id); if (el) el.value = val ?? ''; };
     setC('scp-sp-tools-enabled', s.toolsEnabled);
     setV('scp-sp-tools-max-rounds', s.toolsMaxRounds ?? 5);
+    setV('scp-sp-tools-result-budget', s.toolsResultBudget ?? TOOL_RESULT_BUDGET);
+    setV('scp-sp-tools-keep-budget', s.toolsKeepBudget ?? TOOL_KEEP_BUDGET);
     setV('scp-sp-tools-gen-retry', s.toolsGenRetryMax ?? 1);
     setC('scp-sp-tools-collapse', s.toolsCollapseChains !== false);
     setV('scp-sp-tools-collapse-min', s.toolsCollapseThreshold ?? 3);

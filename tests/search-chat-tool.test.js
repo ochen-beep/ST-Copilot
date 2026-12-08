@@ -1,5 +1,5 @@
-// search_chat contract: honest 500-char preview by default, full:true mode with
-// a 20000-char cap, 5-result default in full mode, and full implying content.
+// search_chat contract: message text is complete by default; a match that does not
+// fit the result budget arrives as an excerpt around the match with a way to read it whole.
 import { describe, it, expect, beforeEach } from 'vitest';
 
 let engine;
@@ -22,44 +22,50 @@ beforeEach(async () => {
     ];
 });
 
-describe('search_chat preview mode', () => {
-    it('truncates long matches at 500 chars with an honest marker', async () => {
+describe('search_chat content', () => {
+    it('returns long matches complete', async () => {
         const r = await engine.executeTool('search_chat', { queries: ['needle'] });
         expect(r.found).toBe(1);
-        const c = r.results[0].content;
-        expect(c).toHaveLength(500 + '...[truncated — 6006 chars total, pass full:true for complete text]'.length);
-        expect(c).toContain('...[truncated — 6006 chars total, pass full:true for complete text]');
+        expect(r.results[0].content).toBe(bigMsg);
     });
 
     it('keeps short matches intact', async () => {
         const r = await engine.executeTool('search_chat', { queries: ['match two'] });
         expect(r.results[0].content).toBe('match two');
     });
-});
 
-describe('search_chat full mode', () => {
-    it('full:true returns the complete untruncated text', async () => {
-        const r = await engine.executeTool('search_chat', { queries: ['needle'], full: true });
-        expect(r.results[0].content).toBe(bigMsg);
-        expect(r.results[0].content).toContain('NEEDLE');
-    });
-
-    it('full:true defaults max_results to 5', async () => {
+    it('the legacy full flag changes nothing', async () => {
         const r = await engine.executeTool('search_chat', { queries: ['match'], full: true });
-        expect(r.found).toBe(5);
-        const preview = await engine.executeTool('search_chat', { queries: ['match'] });
-        expect(preview.found).toBe(7);
+        expect(r.found).toBe(7);
+        expect(r.results[0].content).toBe('short match one');
     });
 
-    it('full implies content even with include_content:false', async () => {
-        const r = await engine.executeTool('search_chat', { queries: ['match two'], full: true, include_content: false });
-        expect(r.results[0].content).toBe('match two');
+    it('include_content:false returns indexes only', async () => {
+        const r = await engine.executeTool('search_chat', { queries: ['match two'], include_content: false });
+        expect(r.results[0].content).toBeUndefined();
     });
 
-    it('full:true caps at 20000 chars with a marker', async () => {
-        ctx.chat = [{ mes: 'x'.repeat(25000) + ' needle', is_user: false }];
-        const r = await engine.executeTool('search_chat', { queries: ['needle'], full: true });
-        expect(r.results[0].content).toHaveLength(20000 + '...[truncated — 25007 chars total]'.length);
-        expect(r.results[0].content).toContain('...[truncated — 25007 chars total]');
+    it('reduces a match above the budget to an excerpt around the match', async () => {
+        const long = 'x'.repeat(20000) + 'NEEDLE' + 'y'.repeat(20000);
+        ctx.chat = [{ mes: long, is_user: false }];
+        ctx.extensionSettings['st_copilot'].toolsResultBudget = 5000;
+        const r = await engine.executeTool('search_chat', { queries: ['NEEDLE'] });
+        const c = r.results[0].content;
+        expect(c.length).toBeLessThan(5000);
+        expect(c).toContain('NEEDLE');
+        expect(c).toContain('[excerpt around the match; 40006 chars total. full text: get_recent_messages offset:0 count:1 from_end:false]');
+    });
+
+    it('returns whole matches first and excerpts the ones the budget cannot hold', async () => {
+        const first = 'p'.repeat(30000) + 'NEEDLE';
+        const second = 'NEEDLE' + 'q'.repeat(30000);
+        ctx.chat = [{ mes: first, is_user: false }, { mes: second, is_user: false }];
+        const r = await engine.executeTool('search_chat', { queries: ['NEEDLE'] });
+        expect(r.results[0].content).toBe(first);
+        const c = r.results[1].content;
+        expect(c.length).toBeLessThan(21000);
+        expect(c.startsWith('NEEDLE')).toBe(true);
+        expect(c).toContain('excerpt around the match');
+        expect(c).toContain('offset:1 count:1');
     });
 });

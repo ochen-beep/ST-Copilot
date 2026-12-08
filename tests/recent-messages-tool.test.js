@@ -39,4 +39,18 @@ describe('get_recent_messages tool contract', () => {
         const res = await executeTool('get_recent_messages', { count: 2, from_end: false });
         expect(res.messages.map(m => m.index)).toEqual([0, 1]);
     });
+
+    it('returns whole messages while they fit the budget and says how to continue', async () => {
+        const ctx = SillyTavern.getContext();
+        ctx.extensionSettings['st_copilot'] = { ...(ctx.extensionSettings['st_copilot'] || {}), toolsResultBudget: 3000 };
+        ctx.chat = Array.from({ length: 6 }, (_, i) => ({ mes: 'm'.repeat(1300) + i, is_user: false }));
+        const res = await executeTool('get_recent_messages', { count: 6 });
+        expect(res.messages.map(m => m.index)).toEqual([4, 5]);
+        expect(res.messages[1].content).toBe('m'.repeat(1300) + '5');
+        expect(res.note).toContain('Continue with offset:0, count:4, from_end:false.');
+
+        const next = await executeTool('get_recent_messages', { offset: 0, count: 4, from_end: false });
+        expect(next.messages.map(m => m.index)).toEqual([0, 1]);
+        expect(next.note).toContain('Continue with offset:2, count:2, from_end:false.');
+    });
 });

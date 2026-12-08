@@ -4,7 +4,9 @@ import {
     DEFAULT_SYSTEM_PROMPT,
     DEFAULT_MEMORY_PROMPT,
     DEFAULT_LB_MANAGE_PROMPT,
-    THEME_PRESETS
+    THEME_PRESETS,
+    TOOL_RESULT_BUDGET,
+    TOOL_KEEP_BUDGET,
 } from './constants.js';
 import { _dbgDiffSettings } from './utils/util-debug.js';
 import { invalidateSystemPromptCache } from './state.js';
@@ -107,6 +109,8 @@ const DEFAULT_SETTINGS = {
     toolsEnabled: true,
     toolsThinking: false,
     toolsMaxRounds: 5,
+    toolsResultBudget: TOOL_RESULT_BUDGET,
+    toolsKeepBudget: TOOL_KEEP_BUDGET,
     toolsProtocol: 'text',
     toolsGenRetryMax: 1,
     toolsCollapseChains: true,

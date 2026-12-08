@@ -18,7 +18,7 @@ import { buildLorebookContextBlock, buildLBAIInstructions, expandOutletsAsync } 
 import { buildCharacterContextBlock, buildCharEditAIInstructions } from './features/feature-character-engine.js';
 import { buildChatEditAIInstructions } from './features/feature-chatedit-engine.js';
 import { buildMemoryContextBlock, buildMemoryAIInstructions, processMemoryUpdates, stripMemoryBlock } from './features/feature-memory.js';
-import { buildToolCallsSystemBlock, parseToolCallsFromText, stripToolCallsFromText, executeTool, getEnabledTools, toOpenAITools, extractProviderToolCalls, findToolCallCut, closeUnclosedToolCallFence, classifyToolError, MALFORMED_TOOL_CALL_ERROR } from './features/feature-tools-engine.js';
+import { buildToolCallsSystemBlock, parseToolCallsFromText, stripToolCallsFromText, executeTool, getEnabledTools, toOpenAITools, extractProviderToolCalls, findToolCallCut, closeUnclosedToolCallFence, classifyToolError, compactToolResults, MALFORMED_TOOL_CALL_ERROR } from './features/feature-tools-engine.js';
 
 import { updateMsgCount, smartScrollToBottom, setGeneratingState, showGenerationError, _renderMsgBodyContent, _refreshSwipeBars, appendMsgEl } from './ui/ui-chat.js';
 import { getDisplayContent, extractToolCallPlaceholders, renderMarkdown, postProcessHTMLBlocks } from './ui/ui-chat.js';
@@ -913,13 +913,15 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
             let roundRawToolCalls = result.rawToolCalls || null;
             let extraHistory = [];
             let nativeHistory = [];
-            // Anti-loop: fingerprints of successfully executed calls per generation.
-            // A repeat with the same arguments is not executed — the model gets a
-            // note and must clarify or answer. Errors never enter the Set: a retry is legitimate.
-            const executedToolFingerprints = new Set();
+            // Anti-loop: fingerprints of successfully executed calls per generation,
+            // mapped to their round. A repeat with the same arguments is not executed —
+            // the model gets a note and must clarify or answer. Errors never enter the
+            // Map: a retry is legitimate.
+            const executedToolFingerprints = new Map();
             // Tool rounds (overwritten every round): the final no-tools pass uses
             // the last one to inject the results into the prompt.
             let roundEntries = [];
+            let stubbedRounds = new Set();
 
             accumulatedText = roundText;
             accumulatedReasoning = roundReasoning || null;
@@ -1069,7 +1071,7 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
                         // Successful executions were invisible in the debug log —
                         // the interruption diagnosis needs the full per-tool trail.
                         _dbgAdd('TOOL_EXECUTED', { run: run.token, toolName: entry.name, status: entry.status, ms: Math.round(performance.now() - t0) });
-                        if (entry.status === 'done') executedToolFingerprints.add(fingerprint);
+                        if (entry.status === 'done') executedToolFingerprints.set(fingerprint, round);
                     } catch (e) {
                         const { kind, userMessage } = classifyToolError(e);
                         _dbgAdd('TOOL_EXECUTION_FAILED', { toolName: entry.name, kind, error: e.message });
@@ -1106,16 +1108,12 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
                             _round: round,
                         });
                     }
-                    // Compaction (Anthropic clear_tool_uses pattern): results of all
-                    // rounds except the last executed one collapse into a placeholder.
-                    // The freshest round must stay verbatim — otherwise the model never
-                    // sees the results it called the tools for. assistant.tool_calls
-                    // untouched: the API requires tool_calls → tool-message pairs.
-                    for (const m of nativeHistory) {
-                        if (m.role === 'tool' && m._round < round - 1) {
-                            m.content = `[${m._toolName}: result removed from context to save tokens]`;
-                        }
-                    }
+                    // Retention by size: closed rounds stay verbatim until the generation's
+                    // tool results exceed the budget, oldest first. The freshest round must
+                    // stay verbatim — otherwise the model never sees the results it called
+                    // the tools for. assistant.tool_calls untouched: the API requires
+                    // tool_calls → tool-message pairs.
+                    stubbedRounds = compactToolResults(nativeHistory, round, settings.toolsKeepBudget);
                     for (const eh of nativeHistory) {
                         session.messages.push({ id: `tc_hist_${round}_${nativeHistory.indexOf(eh)}`, role: eh.role, content: eh.content, tool_calls: eh.tool_calls, tool_call_id: eh.tool_call_id, timestamp: Date.now(), _tcTemp: true });
                     }
@@ -1127,17 +1125,16 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
 
                     extraHistory.push({ role: 'user', content: `<tool_results>\n${toolResultsText}\n</tool_results>\n\nCONTINUE your response using these results. Write exactly where you left off.`, _round: round });
 
-                    // Compaction as in the native branch: fresh results are mandatory,
-                    // older rounds collapse into a placeholder.
-                    for (const eh of extraHistory) {
-                        if (eh._round !== undefined && eh._round < round - 1) {
-                            eh.content = `[tool results from round ${eh._round + 1} removed from context to save tokens]`;
-                        }
-                    }
+                    // Retention by size, as in the native branch: fresh results are mandatory.
+                    stubbedRounds = compactToolResults(extraHistory, round, settings.toolsKeepBudget);
 
                     for (const eh of extraHistory) {
                         session.messages.push({ id: `tc_hist_${Date.now()}_${extraHistory.indexOf(eh)}_${round}`, role: eh.role, content: eh.content, timestamp: Date.now(), _tcTemp: true });
                     }
+                }
+                // A stubbed result is out of the model's view: its call may run again.
+                for (const [fingerprint, fingerprintRound] of executedToolFingerprints) {
+                    if (stubbedRounds.has(fingerprintRound)) executedToolFingerprints.delete(fingerprint);
                 }
 
                 const thinkingText = document.getElementById('scp-thinking-text');

@@ -1,4 +1,4 @@
-import { DEFAULT_TOOLS_PROMPT, TOOL_CALL_FORMAT_BLOCK, TOOL_DEFINITIONS } from '../constants.js';
+import { DEFAULT_TOOLS_PROMPT, TOOL_CALL_FORMAT_BLOCK, TOOL_DEFINITIONS, TOOL_RESULT_BUDGET, TOOL_KEEP_BUDGET } from '../constants.js';
 import { getSettings, getEffectiveSettings } from '../session.js';
 import { state } from '../state.js';
 import { _ensureWrapped } from '../utils/util-text.js';
@@ -61,6 +61,73 @@ function normalizeSearchResults(provider, data) {
     return { items, answer };
 }
 
+const resultBudget = () => Number(getEffectiveSettings().toolsResultBudget) || TOOL_RESULT_BUDGET;
+
+// One budget per call: items are returned whole while they fit; the rest share what
+// is left, so every hit is still reported and none is silently cut.
+function fitItems(items, budget, reduce) {
+    const size = item => JSON.stringify(item).length + 1;
+    let used = 0, whole = 0;
+    while (whole < items.length && used + size(items[whole]) <= budget) used += size(items[whole++]);
+    const share = Math.max(400, Math.floor((budget - used) / Math.max(1, items.length - whole)));
+    return items.map((item, i) => (i < whole ? item : reduce(item, share)));
+}
+
+// Head and tail with an exact notice of what is missing and how to get it.
+function clipText(text, max, howToGetRest) {
+    if (text.length <= max) return text;
+    const head = Math.ceil(max / 2);
+    return `${text.slice(0, head)}\n…[${text.length} chars total, the middle is omitted. ${howToGetRest}]…\n${text.slice(-(max - head))}`;
+}
+
+// Search hit that does not fit whole: the window around the match. A head-only preview
+// hides the very words the model searched for.
+function excerptAround(text, at, howToGetRest, share) {
+    const room = Math.max(200, share - 160);
+    const from = Math.max(0, at - Math.floor(room * 0.3));
+    const to = Math.min(text.length, from + room);
+    if (from === 0 && to === text.length) return text;
+    return `${from > 0 ? '…' : ''}${text.slice(from, to)}${to < text.length ? '…' : ''}\n[excerpt around the match; ${text.length} chars total. ${howToGetRest}]`;
+}
+
+// Character offset of the first query hit in the text (0 when only name or keys matched).
+function matchOffset(text, parsedQueries) {
+    const lower = text.toLowerCase();
+    for (const pq of parsedQueries) {
+        if (pq.type === 'regex' && pq.re) {
+            pq.re.lastIndex = 0;
+            const hit = pq.re.exec(text);
+            pq.re.lastIndex = 0;
+            if (hit) return hit.index;
+        } else if (pq.type === 'text') {
+            const at = lower.indexOf(pq.lq);
+            if (at >= 0) return at;
+            const token = pq.lq.split(/\s+/).find(t => t && lower.includes(t));
+            if (token) return lower.indexOf(token);
+        }
+    }
+    return 0;
+}
+
+// Retention by size, not age: results of closed rounds stay verbatim until the
+// generation's tool results exceed the budget, then the oldest rounds become stubs.
+// Returns the stubbed rounds so their calls can be executed again.
+export function compactToolResults(entries, currentRound, budget = TOOL_KEEP_BUDGET) {
+    const isResult = m => m._round !== undefined && (m.role === 'tool' || m.role === 'user');
+    let total = entries.filter(isResult).reduce((sum, m) => sum + m.content.length, 0);
+    const stubbedRounds = new Set();
+    for (const m of entries) {
+        if (total <= budget) break;
+        if (!isResult(m) || m._round >= currentRound || m._stubbed) continue;
+        total -= m.content.length;
+        m.content = `[${m._toolName || 'tool results'}: removed from context to free space — call the tool again if you need this result]`;
+        m._stubbed = true;
+        total += m.content.length;
+        stubbedRounds.add(m._round);
+    }
+    return stubbedRounds;
+}
+
 export async function executeTool(toolName, toolInput) {
     const ctx = SillyTavern.getContext();
     switch (toolName) {
@@ -80,11 +147,10 @@ export async function executeTool(toolName, toolInput) {
             const role = toolInput.role || 'all';
             const fromIdx = toolInput.from_index ?? 0;
             const toIdx = toolInput.to_index ?? msgs.length - 1;
-            // full=true: модель обязана видеть точный текст перед правкой (якоря дословные).
-            const full = !!toolInput.full;
-            const maxLen = full ? 20000 : 500;
-            const maxResults = Math.min(toolInput.max_results ?? (full ? 5 : 10), 50);
-            const includeContent = full || toolInput.include_content !== false;
+            // Content is whole by default; a match the result budget cannot hold comes
+            // as an excerpt around the match.
+            const maxResults = Math.min(toolInput.max_results ?? 10, 50);
+            const includeContent = toolInput.include_content !== false;
 
             const results = [];
             for (let i = Math.max(0, fromIdx); i <= Math.min(msgs.length - 1, toIdx); i++) {
@@ -108,16 +174,18 @@ export async function executeTool(toolName, toolInput) {
                 
                 if (matched) {
                     const entry = { index: i, role: m.is_user ? 'user' : 'assistant', name: m.name || (m.is_user ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')) };
-                    if (includeContent) {
-                        entry.content = text.length > maxLen
-                            ? text.slice(0, maxLen) + `...[truncated — ${text.length} chars total${full ? '' : ', pass full:true for complete text'}]`
-                            : text;
-                    }
+                    if (includeContent) entry.content = text;
                     results.push(entry);
                     if (results.length >= maxResults) break;
                 }
             }
-            return { found: results.length, results, note: `Use 'index' values in chat-changes proposals. Total messages searched: ${Math.min(msgs.length - 1, toIdx) - Math.max(0, fromIdx) + 1}` };
+            const fitted = includeContent
+                ? fitItems(results, resultBudget(), (item, share) => {
+                    const text = msgs[item.index].mes || '';
+                    return { ...item, content: excerptAround(text, matchOffset(text, parsedQueries), `full text: get_recent_messages offset:${item.index} count:1 from_end:false`, share) };
+                })
+                : results;
+            return { found: results.length, results: fitted, note: `Use 'index' values in chat-changes proposals. Total messages searched: ${Math.min(msgs.length - 1, toIdx) - Math.max(0, fromIdx) + 1}` };
         }
         case 'search_lorebook_entry': {
             const activeBooks = getActiveLorebookNames();
@@ -136,8 +204,10 @@ export async function executeTool(toolName, toolInput) {
             const searchIn = toolInput.search_in || 'all';
             const onlyConstant = !!toolInput.only_constant;
             const onlyOutlet = !!toolInput.only_outlet;
-            // full=true: модель обязана видеть точный текст перед правкой (якоря дословные).
-            const fullContent = !!toolInput.full;
+            // Content is whole by default; an entry the result budget cannot hold comes
+            // as an excerpt around the match. uids reads chosen entries regardless of queries.
+            const uids = Array.isArray(toolInput.uids) ? toolInput.uids.map(Number) : null;
+            if (!rawQueries.some(q => String(q || '').trim()) && !uids?.length) return { error: 'Provide queries or uids.' };
             const results = [];
             for (const bookName of activeBooks) {
                 if (!isBookVisibleToTools(bookName, lbSettings)) continue;
@@ -186,6 +256,7 @@ export async function executeTool(toolName, toolInput) {
                         }
                         if (matched) break;
                     }
+                    if (uids && uids.includes(entry.uid)) matched = true;
                     
                     if (matched) {
                         const result = {
@@ -197,16 +268,19 @@ export async function executeTool(toolName, toolInput) {
                             is_outlet: isEntryOutlet,
                             outlet_name: outletField || null,
                             disabled: !!entry.disable,
+                            content: entry.content || '',
                         };
-                        if (fullContent) result.content = entry.content || '';
-                        else result.content_preview = (entry.content || '').slice(0, 200) + ((entry.content || '').length > 200 ? '...[truncated — pass full:true for exact text]' : '');
                         results.push(result);
                     }
                     if (results.length >= 20) break;
                 }
                 if (results.length >= 20) break;
             }
-            return { found: results.length, results };
+            const fitted = fitItems(results, resultBudget(), (item, share) => ({
+                ...item,
+                content: excerptAround(item.content, matchOffset(item.content, parsedQueries), `full text: search_lorebook_entry uids:[${item.uid}]`, share),
+            }));
+            return { found: fitted.length, results: fitted };
         }
         case 'get_lorebooks': {
             const lbSettings = getEffectiveSettings();
@@ -269,11 +343,14 @@ export async function executeTool(toolName, toolInput) {
                 .replace(/\n{3,}/g, '\n\n')
                 .trim();
             const max = Math.min(toolInput.max_chars ?? 6000, 20000);
+            const offset = Math.max(0, parseInt(toolInput.offset) || 0);
             return {
                 url,
                 title: doc.title || null,
                 total_length: text.length,
-                text: text.length > max ? text.slice(0, max) + '…[truncated — increase max_chars or read the page in parts]' : text,
+                text: text.slice(offset, offset + max),
+                // Paging instead of a dead-end notice: a long page is read in parts.
+                ...(offset + max < text.length ? { next_offset: offset + max } : {}),
             };
         }
         case 'search_web': {
@@ -365,10 +442,11 @@ export async function executeTool(toolName, toolInput) {
         case 'get_preset_info': {
             const oai = ctx.chatCompletionSettings;
             if (!oai || !Array.isArray(oai.prompts)) return { error: 'Preset data unavailable.' };
-            const full = !!toolInput.full;
             const orderEntry = (oai.prompt_order || []).find(o => Number(o.character_id) === 100001);
             const enabledById = new Map((orderEntry?.order || []).map(e => [e.identifier, e.enabled]));
-            const items = oai.prompts.filter(p => !p.marker).map(p => {
+            // Block content is whole by default; identifiers reads chosen blocks alone.
+            const wanted = Array.isArray(toolInput.identifiers) ? toolInput.identifiers.map(String) : null;
+            const items = oai.prompts.filter(p => !p.marker && (!wanted || wanted.includes(p.identifier))).map(p => {
                 const content = p.content || '';
                 return {
                     identifier: p.identifier,
@@ -378,14 +456,19 @@ export async function executeTool(toolName, toolInput) {
                     enabled: enabledById.get(p.identifier) ?? false,
                     injection_position: p.injection_position ?? 0,
                     injection_depth: p.injection_depth ?? 4,
-                    content: full ? content : (content.length > 200 ? content.slice(0, 200) + '...[truncated — request full=true]' : content),
+                    content,
                 };
             });
+            if (wanted && !items.length) return { error: `No preset block matches identifiers: ${wanted.join(', ')}.` };
+            const prompts = fitItems(items, resultBudget(), (item, share) => ({
+                ...item,
+                content: clipText(item.content, share, `call again with identifiers:["${item.identifier}"] to read this block alone`),
+            }));
             const markers = oai.prompts.filter(p => p.marker === true).map(p => p.identifier);
             return {
                 preset: oai.preset_settings_openai,
                 prompt_order_note: 'Order is global (not per character); "enabled" flags come from prompt_order.',
-                prompts: items,
+                prompts,
                 markers,
                 note: 'markers are content slots (Chat History, World Info, Char Description...) — do NOT target them. Propose changes with a ```preset-changes``` block: add_variant for content iterations, edit for metadata, toggle to switch blocks.',
             };
@@ -412,26 +495,42 @@ export async function executeTool(toolName, toolInput) {
             const count = Math.min(toolInput.count ?? 10, 50);
             const fromEnd = toolInput.from_end !== false;
             const role = toolInput.role || 'all';
-            // full=true: модель обязана видеть точный текст перед правкой (якоря дословные).
-            const maxLen = toolInput.full ? 20000 : 600;
+            // Whole messages, newest first while they fit the result budget; the note
+            // then says how to continue, so nothing arrives as a head-only preview.
+            const budget = resultBudget();
             // offset режет по индексам нативного чата — тому же пространству, что
-            // в поле index результатов: «прочитай сообщение №N» = offset:N, count:1.
+            // и в поле index результатов: «прочитай сообщение №N» = offset:N, count:1.
             const offset = Math.max(0, parseInt(toolInput.offset) || 0);
             let filtered = (ctx.chat || []).map((m, i) => ({ ...m, _idx: i })).filter(m => !isMsgHidden(m, incHidden));
             if (role === 'user') filtered = filtered.filter(m => m.is_user);
             if (role === 'assistant') filtered = filtered.filter(m => !m.is_user);
             if (offset > 0) filtered = filtered.filter(m => m._idx >= offset);
-            if (fromEnd) filtered = filtered.slice(-count);
-            else filtered = filtered.slice(0, count);
-            return {
-                messages: filtered.map(m => ({
+            const page = fromEnd ? filtered.slice(-count) : filtered.slice(0, count);
+            const rows = [];
+            let used = 0;
+            for (const m of (fromEnd ? [...page].reverse() : page)) {
+                const row = {
                     index: m._idx,
                     role: m.is_user ? 'user' : 'assistant',
                     name: m.name || (m.is_user ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')),
                     send_date: m.send_date ?? null,
-                    content: (m.mes || '').length > maxLen ? m.mes.slice(0, maxLen) + '...[truncated — request full=true]' : (m.mes || ''),
-                })),
-                note: 'Use "index" values in chat-changes proposals for precise targeting, and copy each message\'s send_date into msg_date/msg_dates so the edit is skipped if the chat shifted. Copy send_date VERBATIM from THIS turn\'s output — never invent or reformat dates; if you did not call get_recent_messages in this turn, omit msg_date/msg_dates.',
+                    content: m.mes || '',
+                };
+                const size = JSON.stringify(row).length + 1;
+                // The first message is clipped rather than dropped when it exceeds the budget alone.
+                if (!rows.length && size > budget) row.content = clipText(row.content, Math.max(1000, budget - 400), 'raise the result budget in Copilot settings');
+                else if (rows.length && used + size > budget) break;
+                rows.push(row);
+                used += size;
+            }
+            if (fromEnd) rows.reverse();
+            const omitted = page.length - rows.length;
+            const continueNote = omitted
+                ? `${omitted} older message(s) not shown because of the result budget. Continue with offset:${page[0]._idx + (fromEnd ? 0 : rows.length)}, count:${omitted}, from_end:false. `
+                : '';
+            return {
+                messages: rows,
+                note: continueNote + 'Use "index" values in chat-changes proposals for precise targeting, and copy each message\'s send_date into msg_date/msg_dates so the edit is skipped if the chat shifted. Copy send_date VERBATIM from THIS turn\'s output — never invent or reformat dates; if you did not call get_recent_messages in this turn, omit msg_date/msg_dates.',
             };
         }
         default: return { error: `Unknown tool: ${toolName}` };

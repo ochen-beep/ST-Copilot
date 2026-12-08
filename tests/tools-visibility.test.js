@@ -130,7 +130,7 @@ describe('lorebook tools respect excluded books and disabled entries', () => {
         expect(miss.error).toContain('ToolBook');
     });
 
-    it('full=true returns complete entry content; default preview carries a hint', async () => {
+    it('entry content is complete by default; uids reads an entry regardless of queries', async () => {
         seedSettings({ lorebookExcludedBooks: [] });
         const long = 'X'.repeat(300) + ' EXACT TAIL';
         // уникальное имя книги: wiCache живёт 30 с и переживает соседние тесты
@@ -138,14 +138,15 @@ describe('lorebook tools respect excluded books and disabled entries', () => {
             0: { uid: 0, comment: 'LongEntry', content: long, key: ['e'], disable: false },
         } } : null;
         window.selected_world_info = ['FullContentBook'];
-        const preview = await engine.executeTool('search_lorebook_entry', { queries: ['LongEntry'] });
-        expect(preview.results[0].content_preview).toContain('truncated');
-        expect(preview.results[0].content_preview).not.toContain('EXACT TAIL');
-        expect(preview.results[0].content_preview).toContain('full:true');
+        const r = await engine.executeTool('search_lorebook_entry', { queries: ['LongEntry'] });
+        expect(r.results[0].content).toBe(long);
+        expect(r.results[0].content_preview).toBeUndefined();
 
-        const full = await engine.executeTool('search_lorebook_entry', { queries: ['LongEntry'], full: true });
-        expect(full.results[0].content).toBe(long);
-        expect(full.results[0].content_preview).toBeUndefined();
+        const byUid = await engine.executeTool('search_lorebook_entry', { queries: ['zzz-no-match'], uids: [0] });
+        expect(byUid.results[0].content).toBe(long);
+
+        const empty = await engine.executeTool('search_lorebook_entry', { queries: [''] });
+        expect(empty.error).toContain('uids');
     });
 });
 
