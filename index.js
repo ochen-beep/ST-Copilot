@@ -536,7 +536,7 @@ Identity guard: for every action that addresses existing messages (msg_index / m
 
     const DEFAULT_PRESET_EDIT_DIRECTIVE = `You may propose edits to the ACTIVE chat completion PRESET — the generation preset that shapes the user's MAIN roleplay chat. Be conservative: propose only what the user asked for.
 
-Workflow: 1) call get_preset_info (full:true) to read the current blocks verbatim. 2) Output ONE preset-changes block with your proposal. The user reviews it — never claim changes are applied.
+Workflow: 1) call get_preset_info to read the current blocks verbatim. 2) Output ONE preset-changes block with your proposal. The user reviews it — never claim changes are applied.
 
 Operations:
 - add_variant: iterate on a block's CONTENT without destroying it. The engine creates a "{name} • AI N" copy right below the original, enables the copy and disables the original — reversible by toggles. PREFER this for every content change (style, wording, strictness).
@@ -547,7 +547,7 @@ Rules:
 - Blocks with "marker": true (Chat History, World Info, Char Description etc.) are content slots — never target them.
 - The preset is GLOBAL: it changes the user's live roleplay chats, not just this Copilot session.
 - Keep instruction text short, direct and positive; never emit empty placeholders — every content must be complete and functional.
-- Read the block with get_preset_info full:true before rewriting its content.
+- Read the block with get_preset_info before rewriting its content.
 
 {{preset_edit_format}}`;
 
@@ -795,9 +795,17 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
             fontSize: '--scp-font-size',
         };
 
+    // One tool call returns whole items while they fit this many characters. Results of
+    // earlier rounds stay verbatim until the generation's tool results exceed the keep budget.
+    const TOOL_RESULT_BUDGET = 50_000;
+    const TOOL_KEEP_BUDGET = 200_000;
+    // Alternate swipes of the last message that fit in the prompt: one message can carry
+    // hundreds of swipes, which would crowd out everything else.
+    const ALT_SWIPES_BUDGET = 100_000;
+
     const TOOL_DEFINITIONS = [
-            {
-                id: 'search_chat',
+        {
+            id: 'search_chat',
                 name: 'search_chat',
                 label: 'Search Chat History',
                 icon: 'fa-comments',
@@ -814,9 +822,9 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
                         role: { type: 'string', enum: ['all', 'user', 'assistant'], description: 'Which messages to search' },
                         from_index: { type: 'number', description: 'Start search from this message index (optional)' },
                         to_index: { type: 'number', description: 'End search at this message index (optional)' },
-                        max_results: { type: 'number', description: 'Maximum number of results to return (default 10, or 5 in full mode)' },
-                        include_content: { type: 'boolean', description: 'Include message content preview — first 500 chars (default true)' },
-                        full: { type: 'boolean', description: 'Return complete untruncated message text (cap 20000 chars) instead of a 500-char preview. Default max_results drops to 5 in this mode. REQUIRED before editing a message — anchors must quote the exact text (default false)' },
+                        max_results: { type: 'number', description: 'Maximum number of results to return (default 10, max 50)' },
+                        include_content: { type: 'boolean', description: 'Include message content (default true). Content is complete; a match that does not fit the result budget comes as an excerpt around the match with a note on how to get the full text' },
+                        full: { type: 'boolean', description: 'Accepted for compatibility; message text is already complete by default (default false)' },
                     },
                     required: ['queries'],
                 },
@@ -840,9 +848,9 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
                         search_in: { type: 'string', enum: ['all', 'name', 'keys', 'content'], description: 'Where to search (default: all)' },
                         only_constant: { type: 'boolean', description: 'If true, return only constant (always-active) entries' },
                         only_outlet: { type: 'boolean', description: 'If true, return only outlet entries (injected via {{outlet::name}} macro)' },
-                        full: { type: 'boolean', description: 'Return full untruncated entry content instead of a 200-char preview. REQUIRED before proposing edits — patch anchors must quote the exact text (default false)' },
+                        uids: { type: 'array', items: { type: 'number' }, description: 'Also return these entries (by uid) regardless of the queries — use it to read an entry whole' },
+                        full: { type: 'boolean', description: 'Accepted for compatibility; entry content is already complete by default (default false)' },
                     },
-                    required: ['queries'],
                 },
             },
             {
@@ -910,11 +918,11 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
                 schema: {
                     type: 'object',
                     properties: {
-                        count: { type: 'number', description: 'Number of recent messages to retrieve (default 10, max 50)' },
+                        count: { type: 'number', description: 'Number of messages to retrieve (default 10, max 50). Messages come back complete; if they do not fit the result budget, the newest are returned and the note says how to continue' },
                         from_end: { type: 'boolean', description: 'If true, count from end of chat (default true)' },
                         offset: { type: 'number', description: 'Only include messages at or after this chat index. Use with from_end:false and count to read the middle of a long chat, e.g. offset:N count:1 from_end:false reads message #N (default 0)' },
                         role: { type: 'string', enum: ['all', 'user', 'assistant'], description: 'Filter by role (default all)' },
-                        full: { type: 'boolean', description: 'Return full untruncated text. REQUIRED before editing a message — anchors must quote the exact text (default false)' },
+                        full: { type: 'boolean', description: 'Accepted for compatibility; message text is already complete by default (default false)' },
                     },
                 },
             },
@@ -923,12 +931,13 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
                 name: 'get_preset_info',
                 label: 'Get Preset Info',
                 icon: 'fa-sliders',
-                description: 'Read the active chat completion preset: preset name and prompt blocks (identifier, name, role, class, enabled, injection position/depth, content). Call with full:true before proposing preset edits.',
+                description: 'Read the active chat completion preset: preset name and prompt blocks (identifier, name, role, class, enabled, injection position/depth, content). Call it before proposing preset edits.',
                 settingKey: 'toolsEnabled_get_preset_info',
                 schema: {
                     type: 'object',
                     properties: {
-                        full: { type: 'boolean', description: 'Return full untruncated block contents (default false). REQUIRED before rewriting a block — the new content must cover the original verbatim.' },
+                        identifiers: { type: 'array', items: { type: 'string' }, description: 'Limit to these prompt blocks by identifier. Block content is complete; blocks that do not fit the result budget are clipped and can be read alone by their identifier' },
+                        full: { type: 'boolean', description: 'Accepted for compatibility; block content is already complete by default (default false)' },
                     },
                 },
             },
@@ -943,7 +952,8 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
                     type: 'object',
                     properties: {
                         url: { type: 'string', description: 'Full http(s) URL of the page to read' },
-                        max_chars: { type: 'number', description: 'Max characters of text to return (default 6000, max 20000)' },
+                        max_chars: { type: 'number', description: 'Max characters of text to return per call (default 6000, max 20000)' },
+                        offset: { type: 'number', description: 'Character offset to continue reading a long page; the result carries next_offset while more text remains' },
                     },
                     required: ['url'],
                 },
@@ -1708,6 +1718,8 @@ Strict JSON only inside the fence: double quotes, escaped newlines in strings, n
         toolsEnabled: true,
         toolsThinking: false,
         toolsMaxRounds: 5,
+        toolsResultBudget: TOOL_RESULT_BUDGET,
+        toolsKeepBudget: TOOL_KEEP_BUDGET,
         toolsProtocol: 'text',
         toolsGenRetryMax: 1,
         toolsCollapseChains: true,
@@ -10741,6 +10753,73 @@ ${scopeHtml}
         return { items, answer };
     }
 
+    const resultBudget = () => Number(getEffectiveSettings().toolsResultBudget) || TOOL_RESULT_BUDGET;
+
+    // One budget per call: items are returned whole while they fit; the rest share what
+    // is left, so every hit is still reported and none is silently cut.
+    function fitItems(items, budget, reduce) {
+        const size = item => JSON.stringify(item).length + 1;
+        let used = 0, whole = 0;
+        while (whole < items.length && used + size(items[whole]) <= budget) used += size(items[whole++]);
+        const share = Math.max(400, Math.floor((budget - used) / Math.max(1, items.length - whole)));
+        return items.map((item, i) => (i < whole ? item : reduce(item, share)));
+    }
+
+    // Head and tail with an exact notice of what is missing and how to get it.
+    function clipText(text, max, howToGetRest) {
+        if (text.length <= max) return text;
+        const head = Math.ceil(max / 2);
+        return `${text.slice(0, head)}\n…[${text.length} chars total, the middle is omitted. ${howToGetRest}]…\n${text.slice(-(max - head))}`;
+    }
+
+    // Search hit that does not fit whole: the window around the match. A head-only preview
+    // hides the very words the model searched for.
+    function excerptAround(text, at, howToGetRest, share) {
+        const room = Math.max(200, share - 160);
+        const from = Math.max(0, at - Math.floor(room * 0.3));
+        const to = Math.min(text.length, from + room);
+        if (from === 0 && to === text.length) return text;
+        return `${from > 0 ? '…' : ''}${text.slice(from, to)}${to < text.length ? '…' : ''}\n[excerpt around the match; ${text.length} chars total. ${howToGetRest}]`;
+    }
+
+    // Character offset of the first query hit in the text (0 when only name or keys matched).
+    function matchOffset(text, parsedQueries) {
+        const lower = text.toLowerCase();
+        for (const pq of parsedQueries) {
+            if (pq.type === 'regex' && pq.re) {
+                pq.re.lastIndex = 0;
+                const hit = pq.re.exec(text);
+                pq.re.lastIndex = 0;
+                if (hit) return hit.index;
+            } else if (pq.type === 'text') {
+                const at = lower.indexOf(pq.lq);
+                if (at >= 0) return at;
+                const token = pq.lq.split(/\s+/).find(t => t && lower.includes(t));
+                if (token) return lower.indexOf(token);
+            }
+        }
+        return 0;
+    }
+
+    // Retention by size, not age: results of closed rounds stay verbatim until the
+    // generation's tool results exceed the budget, then the oldest rounds become stubs.
+    // Returns the stubbed rounds so their calls can be executed again.
+    function compactToolResults(entries, currentRound, budget = TOOL_KEEP_BUDGET) {
+        const isResult = m => m._round !== undefined && (m.role === 'tool' || m.role === 'user');
+        let total = entries.filter(isResult).reduce((sum, m) => sum + m.content.length, 0);
+        const stubbedRounds = new Set();
+        for (const m of entries) {
+            if (total <= budget) break;
+            if (!isResult(m) || m._round >= currentRound || m._stubbed) continue;
+            total -= m.content.length;
+            m.content = `[${m._toolName || 'tool results'}: removed from context to free space — call the tool again if you need this result]`;
+            m._stubbed = true;
+            total += m.content.length;
+            stubbedRounds.add(m._round);
+        }
+        return stubbedRounds;
+    }
+
     async function executeTool(toolName, toolInput) {
         const ctx = SillyTavern.getContext();
         switch (toolName) {
@@ -10760,11 +10839,10 @@ ${scopeHtml}
                 const role = toolInput.role || 'all';
                 const fromIdx = toolInput.from_index ?? 0;
                 const toIdx = toolInput.to_index ?? msgs.length - 1;
-                // full=true: модель обязана видеть точный текст перед правкой (якоря дословные).
-                const full = !!toolInput.full;
-                const maxLen = full ? 20000 : 500;
-                const maxResults = Math.min(toolInput.max_results ?? (full ? 5 : 10), 50);
-                const includeContent = full || toolInput.include_content !== false;
+                // Content is whole by default; a match the result budget cannot hold comes
+                // as an excerpt around the match.
+                const maxResults = Math.min(toolInput.max_results ?? 10, 50);
+                const includeContent = toolInput.include_content !== false;
 
                 const results = [];
                 for (let i = Math.max(0, fromIdx); i <= Math.min(msgs.length - 1, toIdx); i++) {
@@ -10788,16 +10866,18 @@ ${scopeHtml}
                     
                     if (matched) {
                         const entry = { index: i, role: m.is_user ? 'user' : 'assistant', name: m.name || (m.is_user ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')) };
-                        if (includeContent) {
-                            entry.content = text.length > maxLen
-                                ? text.slice(0, maxLen) + `...[truncated — ${text.length} chars total${full ? '' : ', pass full:true for complete text'}]`
-                                : text;
-                        }
+                        if (includeContent) entry.content = text;
                         results.push(entry);
                         if (results.length >= maxResults) break;
                     }
                 }
-                return { found: results.length, results, note: `Use 'index' values in chat-changes proposals. Total messages searched: ${Math.min(msgs.length - 1, toIdx) - Math.max(0, fromIdx) + 1}` };
+                const fitted = includeContent
+                    ? fitItems(results, resultBudget(), (item, share) => {
+                        const text = msgs[item.index].mes || '';
+                        return { ...item, content: excerptAround(text, matchOffset(text, parsedQueries), `full text: get_recent_messages offset:${item.index} count:1 from_end:false`, share) };
+                    })
+                    : results;
+                return { found: results.length, results: fitted, note: `Use 'index' values in chat-changes proposals. Total messages searched: ${Math.min(msgs.length - 1, toIdx) - Math.max(0, fromIdx) + 1}` };
             }
             case 'search_lorebook_entry': {
                 const activeBooks = getActiveLorebookNames();
@@ -10816,8 +10896,10 @@ ${scopeHtml}
                 const searchIn = toolInput.search_in || 'all';
                 const onlyConstant = !!toolInput.only_constant;
                 const onlyOutlet = !!toolInput.only_outlet;
-                // full=true: модель обязана видеть точный текст перед правкой (якоря дословные).
-                const fullContent = !!toolInput.full;
+                // Content is whole by default; an entry the result budget cannot hold comes
+                // as an excerpt around the match. uids reads chosen entries regardless of queries.
+                const uids = Array.isArray(toolInput.uids) ? toolInput.uids.map(Number) : null;
+                if (!rawQueries.some(q => String(q || '').trim()) && !uids?.length) return { error: 'Provide queries or uids.' };
                 const results = [];
                 for (const bookName of activeBooks) {
                     if (!isBookVisibleToTools(bookName, lbSettings)) continue;
@@ -10866,6 +10948,7 @@ ${scopeHtml}
                             }
                             if (matched) break;
                         }
+                        if (uids && uids.includes(entry.uid)) matched = true;
                         
                         if (matched) {
                             const result = {
@@ -10877,16 +10960,19 @@ ${scopeHtml}
                                 is_outlet: isEntryOutlet,
                                 outlet_name: outletField || null,
                                 disabled: !!entry.disable,
+                                content: entry.content || '',
                             };
-                            if (fullContent) result.content = entry.content || '';
-                            else result.content_preview = (entry.content || '').slice(0, 200) + ((entry.content || '').length > 200 ? '...[truncated — pass full:true for exact text]' : '');
                             results.push(result);
                         }
                         if (results.length >= 20) break;
                     }
                     if (results.length >= 20) break;
                 }
-                return { found: results.length, results };
+                const fitted = fitItems(results, resultBudget(), (item, share) => ({
+                    ...item,
+                    content: excerptAround(item.content, matchOffset(item.content, parsedQueries), `full text: search_lorebook_entry uids:[${item.uid}]`, share),
+                }));
+                return { found: fitted.length, results: fitted };
             }
             case 'get_lorebooks': {
                 const lbSettings = getEffectiveSettings();
@@ -10949,11 +11035,14 @@ ${scopeHtml}
                     .replace(/\n{3,}/g, '\n\n')
                     .trim();
                 const max = Math.min(toolInput.max_chars ?? 6000, 20000);
+                const offset = Math.max(0, parseInt(toolInput.offset) || 0);
                 return {
                     url,
                     title: doc.title || null,
                     total_length: text.length,
-                    text: text.length > max ? text.slice(0, max) + '…[truncated — increase max_chars or read the page in parts]' : text,
+                    text: text.slice(offset, offset + max),
+                    // Paging instead of a dead-end notice: a long page is read in parts.
+                    ...(offset + max < text.length ? { next_offset: offset + max } : {}),
                 };
             }
             case 'search_web': {
@@ -11045,10 +11134,11 @@ ${scopeHtml}
             case 'get_preset_info': {
                 const oai = ctx.chatCompletionSettings;
                 if (!oai || !Array.isArray(oai.prompts)) return { error: 'Preset data unavailable.' };
-                const full = !!toolInput.full;
                 const orderEntry = (oai.prompt_order || []).find(o => Number(o.character_id) === 100001);
                 const enabledById = new Map((orderEntry?.order || []).map(e => [e.identifier, e.enabled]));
-                const items = oai.prompts.filter(p => !p.marker).map(p => {
+                // Block content is whole by default; identifiers reads chosen blocks alone.
+                const wanted = Array.isArray(toolInput.identifiers) ? toolInput.identifiers.map(String) : null;
+                const items = oai.prompts.filter(p => !p.marker && (!wanted || wanted.includes(p.identifier))).map(p => {
                     const content = p.content || '';
                     return {
                         identifier: p.identifier,
@@ -11058,14 +11148,19 @@ ${scopeHtml}
                         enabled: enabledById.get(p.identifier) ?? false,
                         injection_position: p.injection_position ?? 0,
                         injection_depth: p.injection_depth ?? 4,
-                        content: full ? content : (content.length > 200 ? content.slice(0, 200) + '...[truncated — request full=true]' : content),
+                        content,
                     };
                 });
+                if (wanted && !items.length) return { error: `No preset block matches identifiers: ${wanted.join(', ')}.` };
+                const prompts = fitItems(items, resultBudget(), (item, share) => ({
+                    ...item,
+                    content: clipText(item.content, share, `call again with identifiers:["${item.identifier}"] to read this block alone`),
+                }));
                 const markers = oai.prompts.filter(p => p.marker === true).map(p => p.identifier);
                 return {
                     preset: oai.preset_settings_openai,
                     prompt_order_note: 'Order is global (not per character); "enabled" flags come from prompt_order.',
-                    prompts: items,
+                    prompts,
                     markers,
                     note: 'markers are content slots (Chat History, World Info, Char Description...) — do NOT target them. Propose changes with a ```preset-changes``` block: add_variant for content iterations, edit for metadata, toggle to switch blocks.',
                 };
@@ -11092,26 +11187,42 @@ ${scopeHtml}
                 const count = Math.min(toolInput.count ?? 10, 50);
                 const fromEnd = toolInput.from_end !== false;
                 const role = toolInput.role || 'all';
-                // full=true: модель обязана видеть точный текст перед правкой (якоря дословные).
-                const maxLen = toolInput.full ? 20000 : 600;
+                // Whole messages, newest first while they fit the result budget; the note
+                // then says how to continue, so nothing arrives as a head-only preview.
+                const budget = resultBudget();
                 // offset режет по индексам нативного чата — тому же пространству, что
-                // в поле index результатов: «прочитай сообщение №N» = offset:N, count:1.
+                // и в поле index результатов: «прочитай сообщение №N» = offset:N, count:1.
                 const offset = Math.max(0, parseInt(toolInput.offset) || 0);
                 let filtered = (ctx.chat || []).map((m, i) => ({ ...m, _idx: i })).filter(m => !isMsgHidden(m, incHidden));
                 if (role === 'user') filtered = filtered.filter(m => m.is_user);
                 if (role === 'assistant') filtered = filtered.filter(m => !m.is_user);
                 if (offset > 0) filtered = filtered.filter(m => m._idx >= offset);
-                if (fromEnd) filtered = filtered.slice(-count);
-                else filtered = filtered.slice(0, count);
-                return {
-                    messages: filtered.map(m => ({
+                const page = fromEnd ? filtered.slice(-count) : filtered.slice(0, count);
+                const rows = [];
+                let used = 0;
+                for (const m of (fromEnd ? [...page].reverse() : page)) {
+                    const row = {
                         index: m._idx,
                         role: m.is_user ? 'user' : 'assistant',
                         name: m.name || (m.is_user ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')),
                         send_date: m.send_date ?? null,
-                        content: (m.mes || '').length > maxLen ? m.mes.slice(0, maxLen) + '...[truncated — request full=true]' : (m.mes || ''),
-                    })),
-                    note: 'Use "index" values in chat-changes proposals for precise targeting, and copy each message\'s send_date into msg_date/msg_dates so the edit is skipped if the chat shifted. Copy send_date VERBATIM from THIS turn\'s output — never invent or reformat dates; if you did not call get_recent_messages in this turn, omit msg_date/msg_dates.',
+                        content: m.mes || '',
+                    };
+                    const size = JSON.stringify(row).length + 1;
+                    // The first message is clipped rather than dropped when it exceeds the budget alone.
+                    if (!rows.length && size > budget) row.content = clipText(row.content, Math.max(1000, budget - 400), 'raise the result budget in Copilot settings');
+                    else if (rows.length && used + size > budget) break;
+                    rows.push(row);
+                    used += size;
+                }
+                if (fromEnd) rows.reverse();
+                const omitted = page.length - rows.length;
+                const continueNote = omitted
+                    ? `${omitted} older message(s) not shown because of the result budget. Continue with offset:${page[0]._idx + (fromEnd ? 0 : rows.length)}, count:${omitted}, from_end:false. `
+                    : '';
+                return {
+                    messages: rows,
+                    note: continueNote + 'Use "index" values in chat-changes proposals for precise targeting, and copy each message\'s send_date into msg_date/msg_dates so the edit is skipped if the chat shifted. Copy send_date VERBATIM from THIS turn\'s output — never invent or reformat dates; if you did not call get_recent_messages in this turn, omit msg_date/msg_dates.',
                 };
             }
             default: return { error: `Unknown tool: ${toolName}` };
@@ -12890,6 +13001,12 @@ ${resultHtml}
             document.getElementById('scp-sp-tools-max-rounds')?.addEventListener('input', e => {
                 getSettings().toolsMaxRounds = parseInt(e.target.value) || 5; saveSettings$1();
             });
+            document.getElementById('scp-sp-tools-result-budget')?.addEventListener('input', e => {
+                getSettings().toolsResultBudget = Math.max(1000, parseInt(e.target.value) || TOOL_RESULT_BUDGET); saveSettings$1();
+            });
+            document.getElementById('scp-sp-tools-keep-budget')?.addEventListener('input', e => {
+                getSettings().toolsKeepBudget = Math.max(1000, parseInt(e.target.value) || TOOL_KEEP_BUDGET); saveSettings$1();
+            });
             document.getElementById('scp-sp-tools-gen-retry')?.addEventListener('input', e => {
                 getSettings().toolsGenRetryMax = Math.max(0, Math.min(3, parseInt(e.target.value) || 0)); saveSettings$1();
             });
@@ -12914,6 +13031,8 @@ ${resultHtml}
         const setV = (id, val) => { const el = document.getElementById(id); if (el) el.value = val ?? ''; };
         setC('scp-sp-tools-enabled', s.toolsEnabled);
         setV('scp-sp-tools-max-rounds', s.toolsMaxRounds ?? 5);
+        setV('scp-sp-tools-result-budget', s.toolsResultBudget ?? TOOL_RESULT_BUDGET);
+        setV('scp-sp-tools-keep-budget', s.toolsKeepBudget ?? TOOL_KEEP_BUDGET);
         setV('scp-sp-tools-gen-retry', s.toolsGenRetryMax ?? 1);
         setC('scp-sp-tools-collapse', s.toolsCollapseChains !== false);
         setV('scp-sp-tools-collapse-min', s.toolsCollapseThreshold ?? 3);
@@ -14562,7 +14681,9 @@ ${resultHtml}
         
         if (depth === 0) return [];
         const total = ctx.chat.length;
-        return ctx.chat.slice(-depth).map((m, i) => extractData(m, total - depth + i));
+        // A chat shorter than the depth would otherwise get negative indices.
+        const start = Math.max(0, total - depth);
+        return ctx.chat.slice(start).map((m, i) => extractData(m, start + i));
     }
 
     async function assembleMessages(session, settings, pendingUserText, pendingAtts = null, genOpts = {}) {
@@ -14598,13 +14719,25 @@ ${resultHtml}
                 if (lastAstMsg) {
                     const stChatMsg = ctx.chat[lastAstMsg.chatIndex];
                     if (stChatMsg && Array.isArray(stChatMsg.swipes) && stChatMsg.swipes.length > 1) {
-                        let swipesXml = '<alternate_swipes>\n';
+                        // Newest swipes that fit the budget, so a message with hundreds of
+                        // swipes cannot crowd out the rest of the prompt.
                         const activeSwipeId = stChatMsg.swipe_id ?? 0;
+                        const candidates = [];
                         stChatMsg.swipes.forEach((sw, idx) => {
                             if (idx === activeSwipeId) return;
                             const text = typeof sw === 'string' ? sw : (sw.mes || '');
-                            if (text) swipesXml += `<swipe index="${idx}">\n${text}\n</swipe>\n`;
+                            if (text) candidates.push({ idx, text });
                         });
+                        const kept = [];
+                        let size = 0;
+                        for (let i = candidates.length - 1; i >= 0; i--) {
+                            size += candidates[i].text.length;
+                            if (kept.length && size > ALT_SWIPES_BUDGET) break;
+                            kept.unshift(candidates[i]);
+                        }
+                        let swipesXml = '<alternate_swipes>\n';
+                        if (kept.length < candidates.length) swipesXml += `<note>${candidates.length - kept.length} older swipe(s) not shown</note>\n`;
+                        for (const c of kept) swipesXml += `<swipe index="${c.idx}">\n${c.text}\n</swipe>\n`;
                         swipesXml += '</alternate_swipes>\n';
                         lastAstMsg.content = swipesXml + lastAstMsg.content;
                     }
@@ -20321,13 +20454,15 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                 let roundRawToolCalls = result.rawToolCalls || null;
                 let extraHistory = [];
                 let nativeHistory = [];
-                // Anti-loop: fingerprints of successfully executed calls per generation.
-                // A repeat with the same arguments is not executed — the model gets a
-                // note and must clarify or answer. Errors never enter the Set: a retry is legitimate.
-                const executedToolFingerprints = new Set();
+                // Anti-loop: fingerprints of successfully executed calls per generation,
+                // mapped to their round. A repeat with the same arguments is not executed —
+                // the model gets a note and must clarify or answer. Errors never enter the
+                // Map: a retry is legitimate.
+                const executedToolFingerprints = new Map();
                 // Tool rounds (overwritten every round): the final no-tools pass uses
                 // the last one to inject the results into the prompt.
                 let roundEntries = [];
+                let stubbedRounds = new Set();
 
                 accumulatedText = roundText;
                 accumulatedReasoning = roundReasoning || null;
@@ -20477,7 +20612,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                             // Successful executions were invisible in the debug log —
                             // the interruption diagnosis needs the full per-tool trail.
                             _dbgAdd('TOOL_EXECUTED', { run: run.token, toolName: entry.name, status: entry.status, ms: Math.round(performance.now() - t0) });
-                            if (entry.status === 'done') executedToolFingerprints.add(fingerprint);
+                            if (entry.status === 'done') executedToolFingerprints.set(fingerprint, round);
                         } catch (e) {
                             const { kind, userMessage } = classifyToolError(e);
                             _dbgAdd('TOOL_EXECUTION_FAILED', { toolName: entry.name, kind, error: e.message });
@@ -20514,16 +20649,12 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                                 _round: round,
                             });
                         }
-                        // Compaction (Anthropic clear_tool_uses pattern): results of all
-                        // rounds except the last executed one collapse into a placeholder.
-                        // The freshest round must stay verbatim — otherwise the model never
-                        // sees the results it called the tools for. assistant.tool_calls
-                        // untouched: the API requires tool_calls → tool-message pairs.
-                        for (const m of nativeHistory) {
-                            if (m.role === 'tool' && m._round < round - 1) {
-                                m.content = `[${m._toolName}: result removed from context to save tokens]`;
-                            }
-                        }
+                        // Retention by size: closed rounds stay verbatim until the generation's
+                        // tool results exceed the budget, oldest first. The freshest round must
+                        // stay verbatim — otherwise the model never sees the results it called
+                        // the tools for. assistant.tool_calls untouched: the API requires
+                        // tool_calls → tool-message pairs.
+                        stubbedRounds = compactToolResults(nativeHistory, round, settings.toolsKeepBudget);
                         for (const eh of nativeHistory) {
                             session.messages.push({ id: `tc_hist_${round}_${nativeHistory.indexOf(eh)}`, role: eh.role, content: eh.content, tool_calls: eh.tool_calls, tool_call_id: eh.tool_call_id, timestamp: Date.now(), _tcTemp: true });
                         }
@@ -20535,17 +20666,16 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
                         extraHistory.push({ role: 'user', content: `<tool_results>\n${toolResultsText}\n</tool_results>\n\nCONTINUE your response using these results. Write exactly where you left off.`, _round: round });
 
-                        // Compaction as in the native branch: fresh results are mandatory,
-                        // older rounds collapse into a placeholder.
-                        for (const eh of extraHistory) {
-                            if (eh._round !== undefined && eh._round < round - 1) {
-                                eh.content = `[tool results from round ${eh._round + 1} removed from context to save tokens]`;
-                            }
-                        }
+                        // Retention by size, as in the native branch: fresh results are mandatory.
+                        stubbedRounds = compactToolResults(extraHistory, round, settings.toolsKeepBudget);
 
                         for (const eh of extraHistory) {
                             session.messages.push({ id: `tc_hist_${Date.now()}_${extraHistory.indexOf(eh)}_${round}`, role: eh.role, content: eh.content, timestamp: Date.now(), _tcTemp: true });
                         }
+                    }
+                    // A stubbed result is out of the model's view: its call may run again.
+                    for (const [fingerprint, fingerprintRound] of executedToolFingerprints) {
+                        if (stubbedRounds.has(fingerprintRound)) executedToolFingerprints.delete(fingerprint);
                     }
 
                     const thinkingText = document.getElementById('scp-thinking-text');
